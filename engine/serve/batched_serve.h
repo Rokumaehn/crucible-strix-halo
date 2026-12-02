@@ -1657,7 +1657,7 @@ class BatchSpecDecoder : public BatchMtpSlots {
                                                const std::vector<uint64_t>& position, const std::vector<int>& cap) {
     struct Chain {
       State* s; size_t index; int rc = 0, depth = 0, copy_depth = 0, offset = 0;
-      std::vector<int> drafts; float margin = 0, q = 1; crucible::DraftValue value; bool open = true;
+      std::vector<int> drafts; float margin = 0, q = 1; crucible::DraftValue value; bool is_open = true;
     };
     std::vector<crucible::VerifySpan> out(ids.size());
     std::vector<Chain> chains;
@@ -1724,29 +1724,29 @@ class BatchSpecDecoder : public BatchMtpSlots {
         p.lookup = true;
         c.drafts = copied;
         crucible::TrimDrafts(c.drafts, s.stops, c.copy_depth);
-        c.open = false;
+        c.is_open = false;
       } else if (s.value) {
         const int bucket = crucible::DraftMarginBucket(c.margin);
         const float pk = s.greedy_cal.P(bucket);
-        if (!c.value.Keep(costs_, pk)) { c.drafts.clear(); c.open = false; }
+        if (!c.value.Keep(costs_, pk)) { c.drafts.clear(); c.is_open = false; }
         else {
           c.value.Add(pk);
           s.buckets.push_back(bucket);
-          c.open = c.depth > 1 && c.value.Try(costs_, s.greedy_cal.Mean());
+          c.is_open = c.depth > 1 && c.value.Try(costs_, s.greedy_cal.Mean());
         }
       } else {
         c.q = DraftAcceptProb(c.margin);
-        c.open = c.depth > 1 && c.q * engine_.DraftPrior() >= s.draft_q;
+        c.is_open = c.depth > 1 && c.q * engine_.DraftPrior() >= s.draft_q;
       }
       // No chain call follows a stop ID.
-      if (!p.lookup && !c.drafts.empty() && crucible::IsStopToken(s.stops, c.drafts.front())) c.open = false;
+      if (!p.lookup && !c.drafts.empty() && crucible::IsStopToken(s.stops, c.drafts.front())) c.is_open = false;
     }
     // Chain levels: one pass per level over the requests whose chain continues.
     for (int k = 1;; ++k) {
       std::vector<Chain*> level;
       std::vector<Engine::MtpSpan> spans;
       for (Chain& c : chains)
-        if (c.open) {
+        if (c.is_open) {
           level.push_back(&c);
           spans.push_back({c.s->slot, stk_[c.s->slot] + size_t(kMaxRows) * kWide, {c.drafts.back()},
                            c.s->mpos + k - 1, true});
@@ -1768,15 +1768,15 @@ class BatchSpecDecoder : public BatchMtpSlots {
             c.value.Add(pk);
             s.buckets.push_back(bucket);
           }
-          c.open = keep && k + 1 < c.depth && c.value.Try(costs_, s.greedy_cal.Mean());
+          c.is_open = keep && k + 1 < c.depth && c.value.Try(costs_, s.greedy_cal.Mean());
         } else {
           c.q *= DraftAcceptProb(margin);
           keep = c.q >= s.draft_q;
-          c.open = keep && k + 1 < c.depth && c.q * engine_.DraftPrior() >= s.draft_q;
+          c.is_open = keep && k + 1 < c.depth && c.q * engine_.DraftPrior() >= s.draft_q;
         }
         if (keep) c.drafts.push_back(next);
-        else c.open = false;
-        if (keep && crucible::IsStopToken(s.stops, next)) c.open = false;
+        else c.is_open = false;
+        if (keep && crucible::IsStopToken(s.stops, next)) c.is_open = false;
       }
     }
     for (Chain& c : chains) {

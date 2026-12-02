@@ -16,6 +16,7 @@
 
 #include "model/flashnext/model.h"
 #include "switches.h"
+#include "compat/meminfo.h"
 #include "runtime/bounds.h"
 #include "runtime/sampling.h"
 #include "runtime/draft_accept.h"
@@ -594,7 +595,7 @@ class Engine {
 
   static void ReportMemory(const char* phase) {
     size_t free, total;
-    HIP_OK(hipMemGetInfo(&free, &total));
+    crucible::DeviceMemoryInfo(free, total);
     std::fprintf(stderr, "memory %s: device free %zu / %zu bytes\n", phase, free, total);
     std::ifstream mem("/proc/meminfo");
     std::string line;
@@ -899,7 +900,7 @@ class Engine {
     const auto bytes = QsaCacheBytes(state.mtp_capacity, state.compact_state);
     const size_t needed = bytes[0] + bytes[1] + bytes[2] + bytes[3];
     size_t free, total;
-    HIP_OK(hipMemGetInfo(&free, &total));
+    crucible::DeviceMemoryInfo(free, total);
     // Preserve the post-warm reserve for the OS, later plans and the frontend.
     const size_t reserve = crucible::MtpCacheReserveBytes();
     if (!CacheAllocationFits(free, needed, reserve))

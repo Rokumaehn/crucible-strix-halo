@@ -73,7 +73,7 @@ inline std::filesystem::path StateRootResolveParent(const std::filesystem::path&
   bool reached = true;
   for (const auto& part : parent) {
     struct stat info{};
-    if (reached && ::stat((prefix / part).c_str(), &info) == 0) {
+    if (reached && ::crucible_stat((prefix / part).c_str(), &info) == 0) {
       prefix /= part;
     } else {
       reached = false;
@@ -114,7 +114,7 @@ inline std::string Mode(mode_t mode) {
 // A link in a parent folder after the resolve: its target is not there (a disk that is not mounted), or it changed.
 inline StateRootVerdict LinkProblem(const std::filesystem::path& link, const std::filesystem::path& real) {
   struct stat info{};
-  if (::stat(link.c_str(), &info) == 0) return Refuse("link", link.string() + " is a link (it changed after the check).", real);
+  if (::crucible_stat(link.c_str(), &info) == 0) return Refuse("link", link.string() + " is a link (it changed after the check).", real);
   const int why = errno;
   std::error_code error;
   const auto target = std::filesystem::read_symlink(link, error).string();
@@ -178,7 +178,7 @@ inline std::string Names(const std::vector<std::string>& names) {
 inline StateRootVerdict ContentProblem(const std::filesystem::path& real, uid_t uid) {
   std::error_code error;
   std::vector<std::string> names;
-  for (const auto& item : std::filesystem::directory_iterator(real, error)) names.push_back(item.path().filename());
+  for (const auto& item : std::filesystem::directory_iterator(real, error)) names.push_back(item.path().filename().string());
   if (error)
     return Refuse("contents-unreadable", "the list of " + real.string() + " cannot be read (" + error.message() + ").", real,
                   true);

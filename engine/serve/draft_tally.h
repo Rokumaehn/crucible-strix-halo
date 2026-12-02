@@ -15,7 +15,7 @@ inline constexpr int kDraftPositions = 7;            // K: the deepest draft pos
 inline constexpr size_t kDraftDetailMax = 2048;      // entries of each per-token map of one request
 inline constexpr int kDraftRunBins = 9;              // runs of full-accept rounds of 1..8 rounds, last bin 9 or more
 // Copy runs (copy-e E1): tokens of consecutive lookup rounds, by length. Bin k holds runs of up to kCopyRunTop[k] tokens.
-inline constexpr std::array<long, 6> kCopyRunTop{8, 16, 24, 31, 63, 1L << 62};  // 1-8, 9-16, 17-24, 25-31, 32-63, 64+
+inline constexpr std::array<long long, 6> kCopyRunTop{8, 16, 24, 31, 63, 1LL << 62};  // 1-8, 9-16, 17-24, 25-31, 32-63, 64+
 inline constexpr size_t CopyRunBin(long tokens) {
   size_t k = 0;
   while (k + 1 < kCopyRunTop.size() && tokens > kCopyRunTop[k]) ++k;

@@ -1,0 +1,221 @@
+# Crucible .NET Server Port - Plan (M4)
+
+A native **C# / .NET 10** replacement for the Python OpenAI-compatible server
+(`server/`), running on **Windows** and driving the Windows engine
+(`build\crucible.exe`) over its existing stdio NDJSON protocol. This is milestone
+**M4** of the Windows port; the engine-side work is in [`PORT_WINDOWS.md`](PORT_WINDOWS.md).
+
+The Python server is ~11.3k LOC across 56 files (plus ~22k LOC of tests). This port
+reimplements its behavior in .NET; it does **not** wrap or embed Python.
+
+---
+
+## 1. Decisions (locked)
+
+| Area | Decision |
+|---|---|
+| Runtime | **.NET 10** (`net10.0`, C# 14), ASP.NET Core 10 / Kestrel |
+| Motivation | **Performance** (HTTP concurrency, JSON, scheduler loop - see sec.3) |
+| Scope | **Full** feature set, **phased** (Phase 1 then Phase 2, sec.7) |
+| Model family | **Qwen only** (Hy4-flash branches dropped) |
+| Tokenizer | **`Microsoft.ML.Tokenizers`** (translate `tokenizer.json`) |
+| Chat templates | **Own Jinja2-subset engine** (`Server.Templates.Jinja`) |
+| Vision | **Magick.NET** (`Magick.NET-Q16-x64`) |
+| Publish | **Framework-dependent** (`--self-contained false`), Windows service |
+| Validation | **None** (no parity oracle, no perf target) - see sec.3 |
+
+---
+
+## 2. What the server does today (reference behavior)
+
+- **Transport to engine:** spawns `crucible serve <ckpt> --ctx N ...` as a child process
+  and speaks **newline-delimited JSON over the child's stdin/stdout** (`server/backend.py`).
+  `stderr` is a log only. Image pixels go through private temp files, not the pipe.
+- **Two dialects on the same pipes:**
+  - *Serial* (`EngineBackend`): one request = one JSON line; engine streams `token`
+    events then a terminal `done`/`error`. One request at a time, no cancel.
+  - *Batch* (`BatchedEngineBackend`): op-based - `open`, `prefill`, `step`,
+    `verify_step`, `spec_step`, `stage`, `ping`, `close` - tagged with a numeric
+    `request_id`; up to 8 concurrent streams, cancellation, backpressure, disk
+    staging, idle keep-alive ping.
+- **Startup handshake:** engine emits a `ready` event (`context`, `model`
+  {arch,vocab,eos,layers,hidden}, `line_bytes`, capability flags `constraint`/`ping`/
+  `cache_tail`/`state_disk`/`stage_job`/ablation). `admission_refused` aborts startup.
+- **API surface:** OpenAI `/v1/chat/completions`, `/v1/completions`, `/v1/responses`,
+  `/v1/models`, tokenize/count; Anthropic `/v1/messages`; SSE streaming; tools;
+  structured output; thinking/reasoning split; vision; session replay / state-disk.
+- **Heavy dependencies:** HuggingFace `tokenizers` (Rust), `jinja2` (chat templates),
+  `PIL` (vision). These are the parts that need real .NET substitutes.
+
+---
+
+## 3. Reality-check caveats (conscious trade-offs)
+
+- **Performance is narrow.** GPU decode of the ~107 GB model dominates end-to-end
+  latency; a C# rewrite does **not** raise tokens/sec. The real wins are HTTP
+  concurrency (Python is thread-per-connection + GIL; Kestrel is async/IOCP), JSON
+  (`System.Text.Json` far faster than `json`), and the batch scheduler loop (Python does
+  ~8 ms JSON round-trips per poll under the GIL). Single-stream decode speed is unchanged.
+- **Tokenizer ID parity is mandatory**, not optional. The engine consumes **token IDs**
+  and asserts special-token IDs; if `Microsoft.ML.Tokenizers` yields different IDs than
+  HF `tokenizers`, output is garbage. This must match exactly regardless of the
+  "good-enough" bar. Note: ML.Tokenizers is managed while HF `tokenizers` is Rust, so
+  tokenization CPU can *increase*.
+- **Jinja engine is a real subproject.** No production Jinja2-compatible C# engine
+  exists (Scriban/Fluid are different languages). We build the subset HF templates use.
+- **No validation** means tokenizer / template / structured-grammar divergence will
+  surface only in production, not CI. A quick manual spot-check at M4.0 is strongly
+  advised even though no harness is required.
+
+---
+
+## 4. Architecture - solution `Crucible.Server`
+
+| Project | Replaces (Python) | Responsibility |
+|---|---|---|
+| `Server.Http` | `http.py`, `api.py`, `response.py`, `messages_api.py`, `responses_api.py`, `anthropic.py`, `output_sink.py` | ASP.NET Core minimal APIs + SSE; request parsing, response building, streaming deltas |
+| `Server.Engine` | `backend.py`, `batch_backend.py`, `batch_scheduler.py` | `Process` host + NDJSON; serial + batch `op` dialects; ready handshake; ping/watchdog; backpressure; cancel; think-cap continuation |
+| `Server.Tokens` | `tokenization.py`, `content_tokens.py` | ML.Tokenizers adapter; encode/decode; incremental UTF-8-safe decoder; special-token-aware content |
+| `Server.Templates.Jinja` | `template.py` | Jinja2-subset interpreter + `tojson`/`raise_exception` |
+| `Server.Structured` | `structured.py`, `format_grammar.py`, `pattern_grammar.py`, `schema_exact.py`, `responses_strict.py`, `schema_limits.py`, `grammar_limits.py` | `response_format`/`json_schema`/`structural_tag` -> engine constraint spec + limits |
+| `Server.Tools` | `tool_*.py` | schema, call parse/stream, invoke, output, tail |
+| `Server.Thinking` | `thinking.py`, `think_budget.py` | reasoning split, think budget |
+| `Server.Vision` | `vision.py`, `pixel_files.py` | Magick.NET decode -> raw RGB + offsets/digests + pixel temp files (Phase 2) |
+| `Server.Model` | `hy4_format.py` (Qwen path), `api.py` STOP_IDS, `metrics.py` MARKERS | Qwen special IDs, stop IDs, token-class markers |
+| `Server.Observability` | `metrics.py`, `timings.py`, `draft_*.py`, `leak_canary.py` | `crucible_turn`/`decode`/`error` log lines; `fcntl` -> `FileStream`/no-op |
+| `Server.Hosting` | `__main__.py`, `api_key.py`, `hosts.py`, `sd_notify.py`, `memory_fit.py`, `rope.py`, `update_check.py` | CLI/config, API keys, host allow-list, watchdog, Windows service |
+
+### .NET 10 stack and primitives
+- `Microsoft.NET.Sdk.Web` host; class libraries for the rest.
+- Kestrel (async, IOCP) for HTTP/SSE; SSE via direct `HttpContext.Response` body writes
+  with `PipeWriter` / pooled buffers.
+- `System.Text.Json` with **source-generated** serializers.
+- `System.Diagnostics.Process` + `BaseStream` async readers; `System.IO.Pipelines` for
+  NDJSON framing; `System.Threading.Channels` for per-job queues / backpressure.
+- Windows service: `Microsoft.Extensions.Hosting` +
+  `Microsoft.Extensions.Hosting.WindowsServices`; systemd `sd_notify` -> `/health`
+  endpoint + `IHostApplicationLifetime`.
+
+### Packages
+- `Microsoft.ML.Tokenizers` (tokenizer)
+- `Magick.NET-Q16-x64` (vision, Phase 2)
+- Jinja: none (own engine)
+
+---
+
+## 5. Engine protocol contract (`Server.Engine` must implement)
+
+- **Launch:** `crucible serve <ckpt> --ctx N [--conversation-cache-mib M] [--prefill P] <opts>`
+  with a **filtered environment**: only the `ENGINE_KEEP_SWITCHES` allow-list of
+  `CRUCIBLE_*` names; drop `CRUCIBLE_ALLOWED_HOSTS`, server-only vars, and service
+  (`sd_notify`) names.
+- **Ready handshake:** validate `context == ctx`; `model` fields (and `eos` in `stop_ids`);
+  `line_bytes` within `[1024, 1<<30]`; read capability flags (`constraint`, `ping`,
+  `cache_tail`, `state_disk`, `stage_job`, ablation). `admission_refused` -> abort.
+- **Framing:** one JSON object per line; enforce `line_bytes` before send; reader caps
+  serial events at 64 KiB.
+- **Serial:** write job line (`ids`, `max_tokens`, `spec`, `stop_ids`, sampling,
+  penalties, policy, optional `constraint`/`images`); read `token` ... `done`/`error`;
+  deliver to a per-job bounded queue with output backpressure (30 s timeout).
+- **Batch:** `open`/`prefill`/`step`/`verify_step`/`spec_step`/`stage`/`ping`/`close`
+  with numeric `request_id`; scheduler picks up to 8 streams; disk `stage` polling; idle
+  `ping`; think-cap pause; `output_timeout`.
+- **Close:** close stdin, wait a flush window (state-disk engines ~85 s), then
+  terminate/kill.
+
+---
+
+## 6. The two hard components
+
+### 6.1 Tokenizer (`Server.Tokens`)
+Parse `tokenizer.json` and reproduce the HF pipeline **exactly** (IDs must match):
+- **normalizer** (NFC / Sequence),
+- **pre-tokenizer** (ByteLevel / Sequence + the GPT-4 Split regex),
+- **BPE** (vocab + merges, `byte_fallback` for unknown UTF-8),
+- **added / special tokens** (`im_start`, `im_end`, `endoftext`, `tool_call`,
+  `/tool_call`, vision pads) with correct IDs,
+- **decoder** (byte-level -> text) plus an **incremental** decoder that buffers partial
+  UTF-8 across tokens (replaces `tokenizers.decoders.DecodeStream`),
+- **content special-token handling** (`content_tokens.py`): special-token strings in
+  client content encoded as text, with per-turn "remember" of which were model-written.
+
+Assert the Qwen special-ID table on load (fail fast on a mismatched checkpoint).
+**Fallback if parity/perf fails:** P/Invoke the Rust `tokenizers` lib via a small C shim.
+
+### 6.2 Jinja engine (`Server.Templates.Jinja`)
+Implement the Jinja2 subset the Qwen `chat_template.jinja` uses:
+- statements `if/elif/else`, `for`, `set`, `macro`/`call`, `filter`, `raw`; whitespace
+  control with `trim_blocks` + `lstrip_blocks`.
+- expressions: `and/or/not`, comparisons, slicing, `~` concat, `|` filters,
+  `is defined`; `.items()`, `namespace()`.
+- custom `tojson` filter (Unicode-preserving, no HTML-escape, `ensure_ascii=False`) and
+  a `raise_exception` global.
+- render context: `messages`, `tools`, `add_generation_prompt`, `enable_thinking`,
+  `reasoning_effort`, plus `*_token` special tokens from `tokenizer_config.json`.
+
+---
+
+## 7. Phasing and milestones
+
+### Phase 1 - usable Qwen OpenAI server (chat + stream + tools + structured)
+- **M4.0** Tokenizer (`Microsoft.ML.Tokenizers` <-> `tokenizer.json`) + Jinja engine.
+  Build first; everything depends on them. (Manual spot-check of IDs/renders advised.)
+- **M4.1** `Server.Engine` serial + batch `op` dialects, tested against **ported fake
+  engines** (`server/tests/fake_engine.py`, `fake_batch_engine.py`,
+  `fake_replay_engine.py`) - no GPU needed.
+- **M4.2** HTTP/SSE + OpenAI `/v1/chat/completions` + `/v1/completions`
+  (non-stream -> stream) end-to-end vs `crucible.exe`.
+- **M4.3** Tokenizer + template integration (real prompts, cache/shared-prefix token math).
+- **M4.4** Tools + thinking split + stop sequences.
+- **M4.5** Structured output (`response_format`/`json_schema`/`structural_tag`) vs the
+  already-ported xgrammar helper.
+- **M4.6** Hosting: CLI/config, API keys, host allow-list, watchdog, framework-dependent
+  publish + Windows service.
+
+### Phase 2 - parity completion
+- **M4.7** Anthropic `/v1/messages` adapter.
+- **M4.8** OpenAI Responses API (+ strict).
+- **M4.9** Vision (Magick.NET; Qwen vision placeholders + pixel temp files).
+- **M4.10** Session replay / state-disk flags + conversation cache.
+- **M4.11** Metrics / log-line parity (`crucible_turn`/`decode`/`error`), draft stats,
+  timings.
+- **M4.12** Load / performance pass.
+
+---
+
+## 8. Vision (Phase 2) - Magick.NET specifics
+- Package `Magick.NET-Q16-x64` (win-x64 native only).
+- Format allow-list PNG/JPEG/WEBP/GIF/BMP; read dimensions via `MagickImageInfo`
+  **before** full decode; set ImageMagick pixel/width/height resource limits to mirror
+  the decompression-bomb guard (`max_pixels * DECODE_FACTOR`).
+- `smart_resize` is pure math (unchanged): multiples of `UNIT=32` within
+  `min_pixels`/`max_pixels`.
+- Alpha -> **opaque white** composite (RGBA/LA/PA and indexed `tRNS`).
+- Resize with `FilterType.Catrom` (Catmull-Rom, close to PIL `BICUBIC`); sRGB, no profile
+  surprises. Not bit-exact; the engine normalizes, so it affects quality only.
+- Output tight **row-major 8-bit RGB** (`H*W*3`) to the private pixel file;
+  `sha256(pack("<II",h,w)+rgb)` digest.
+
+---
+
+## 9. Risks
+
+1. **Tokenizer ID parity** (ML.Tokenizers vs HF) - highest; mandatory; fallback = P/Invoke Rust.
+2. **Jinja template fidelity** - building a correct subset; risk on template features.
+3. **Structured-grammar byte-parity** - must match what the engine's xgrammar accepts.
+4. **Vision pixel parity** (PIL vs Magick) - quality only, not correctness.
+5. **Performance expectation** - gains are in concurrency/JSON/scheduler, not decode.
+6. **No validation** - divergence surfaces in production.
+
+---
+
+## 10. Kickoff inputs (needed to start coding)
+- Qwen **checkpoint dir** with `tokenizer.json`, `tokenizer_config.json`,
+  `chat_template.jinja` (or embedded `chat_template`).
+- **Engine exe** path (`build\crucible.exe`) + the `serve` flags to expose.
+- **Host/port**, API-key policy, allowed hosts.
+
+## 11. Effort
+Full scope, one engineer: roughly **several weeks to a couple of months**, dominated by
+M4.0 (tokenizer + Jinja), M4.5 (structured), and M4.7-M4.8 (two extra API dialects).
+Phasing (Phase 1 first) delivers a usable server well before full parity.

@@ -21,26 +21,41 @@
 #include <chrono>
 #include <condition_variable>
 #include <csignal>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
-#include <fcntl.h>
 #include <fstream>
 #include <list>
-#include <malloc.h>
 #include <map>
 #include <mutex>
+#include <sstream>
+#include <thread>
+#include <tuple>
+#include <variant>
+
+#ifdef _WIN32
+// The grammar helper runs as a separate process (crucible_grammar_helper.exe); the engine spawns one compile worker
+// per cache miss (no fork on Windows), with a Job Object for the address-space and CPU limits and kill-on-close.
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <psapi.h>
+#include <io.h>
+#include <process.h>
+#include <BaseTsd.h>
+typedef SSIZE_T ssize_t;
+#else
+#include <fcntl.h>
+#include <malloc.h>
 #include <poll.h>
 #include <spawn.h>
-#include <sstream>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
-#include <thread>
-#include <tuple>
 #include <unistd.h>
-#include <variant>
+#endif
 
 #if !XGRAMMAR_LOG_CUSTOMIZE
 #error "build the constraint library with -DXGRAMMAR_LOG_CUSTOMIZE=1 (Makefile XGR_DEFINES)"
@@ -302,6 +317,7 @@ void CheckMatcher(const xgrammar::CompiledGrammar& compiled, int rows, int stop,
 }
 
 // ---- Socket and pipe IO ----
+#ifndef _WIN32
 int MsLeft(HelperClock::time_point deadline) {
   const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - HelperClock::now()).count();
   return left <= 0 ? 0 : int(std::min<int64_t>(left, 1 << 30));
@@ -341,6 +357,7 @@ bool RecvAll(int fd, void* data, size_t bytes, HelperClock::time_point deadline)
   }
   return true;
 }
+#endif
 // Blocking: the helper side (the engine closes the socket to stop it).
 bool WriteAll(int fd, const void* data, size_t bytes) {
   const char* at = static_cast<const char*>(data);
@@ -367,7 +384,7 @@ bool ReadAll(int fd, void* data, size_t bytes) {
 template <class T> bool ReadValue(int fd, T& value) { return ReadAll(fd, &value, sizeof(value)); }
 
 constexpr uint32_t kInitMagic = 0x494758ab, kReadyMagic = 0x524758ab, kRequestMagic = 0x514758ab,
-                   kReplyMagic = 0x504758ab;
+                   kReplyMagic = 0x504758ab, kVocabMagic = 0x564758ab;
 constexpr uint64_t kMaxInitTokens = uint64_t(1) << 22, kMaxTokenBytes = uint64_t(1) << 16;
 constexpr int kExitMemory = 3;
 
@@ -381,6 +398,7 @@ struct ReplyHeader {
 };
 
 // ---- The helper child: one compile under its limits ----
+#ifndef _WIN32
 uint64_t AddressSpaceBytes() {
   std::ifstream statm("/proc/self/statm");
   uint64_t pages = 0;
@@ -509,8 +527,10 @@ ReplyHeader RunChild(const xgrammar::TokenizerInfo& info, int rows, int stop, co
   reply.bytes = payload.size();
   return reply;
 }
+#endif  // !_WIN32 (fork/exec helper child)
 
 // ---- The engine side of the helper ----
+#ifndef _WIN32
 int HelperImageFd() {
   static int fd = [] {
     const auto image = ConstraintHelperImage();
@@ -621,6 +641,177 @@ class HelperClient {
   int fd_ = -1;
   pid_t pid_ = -1;
 };
+#else  // _WIN32: the engine spawns one compile-worker process per cache miss (no fork, no persistent helper).
+std::wstring ToWide(const std::string& s) {
+  if (s.empty()) return std::wstring();
+  const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0);
+  std::wstring w(size_t(n), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), w.data(), n);
+  return w;
+}
+std::string ToNarrow(const std::wstring& s) {
+  if (s.empty()) return std::string();
+  const int n = WideCharToMultiByte(CP_UTF8, 0, s.c_str(), -1, nullptr, 0, nullptr, nullptr);
+  std::string p(size_t(n - 1), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, s.c_str(), -1, p.data(), n, nullptr, nullptr);
+  return p;
+}
+std::wstring HelperExePath() {
+  std::wstring buf(32768, L'\0');
+  const DWORD n = GetModuleFileNameW(nullptr, buf.data(), DWORD(buf.size()));
+  buf.resize(n);
+  const auto slash = buf.find_last_of(L"\\/");
+  return slash == std::wstring::npos ? std::wstring(L"crucible_grammar_helper.exe")
+                                     : buf.substr(0, slash + 1) + L"crucible_grammar_helper.exe";
+}
+// The serialized vocabulary, written once per vocab to a temp file the workers read (TokenizerInfo is the only
+// thing a worker needs that is expensive to rebuild; rows/stop/special ride along).
+std::string WriteVocabFile(const xgrammar::TokenizerInfo& info, int rows, int stop,
+                           const std::vector<uint8_t>& special) {
+  const std::string ti = info.SerializeJSON();
+  wchar_t base[MAX_PATH];
+  if (GetTempPathW(MAX_PATH, base) == 0) return std::string();
+  wchar_t uniq[MAX_PATH];
+  if (GetTempFileNameW(base, L"cgx", 0, uniq) == 0) return std::string();
+  std::ofstream f(std::wstring(uniq), std::ios::binary | std::ios::trunc);
+  if (!f) return std::string();
+  const uint32_t head[4] = {kVocabMagic, uint32_t(rows), uint32_t(stop), 0};
+  const uint64_t special_len = special.size(), ti_len = ti.size();
+  f.write(reinterpret_cast<const char*>(head), sizeof(head));
+  f.write(reinterpret_cast<const char*>(&special_len), sizeof(special_len));
+  if (!special.empty()) f.write(reinterpret_cast<const char*>(special.data()), std::streamsize(special.size()));
+  f.write(reinterpret_cast<const char*>(&ti_len), sizeof(ti_len));
+  f.write(ti.data(), std::streamsize(ti.size()));
+  f.close();
+  return ToNarrow(std::wstring(uniq));
+}
+void WritePipe(HANDLE h, const void* data, size_t bytes) {
+  const char* at = static_cast<const char*>(data);
+  while (bytes) {
+    const DWORD chunk = DWORD(std::min<size_t>(bytes, size_t(1) << 30));
+    DWORD done = 0;
+    if (!::WriteFile(h, at, chunk, &done, nullptr) || done == 0) return;
+    at += done;
+    bytes -= size_t(done);
+  }
+}
+class HelperClient {
+ public:
+  explicit HelperClient(std::string vocab_path) : vocab_path_(std::move(vocab_path)) {}
+  ~HelperClient() {
+    if (!vocab_path_.empty()) DeleteFileA(vocab_path_.c_str());
+  }
+  HelperClient(const HelperClient&) = delete;
+  HelperClient& operator=(const HelperClient&) = delete;
+
+  // One compile in a fresh worker process, bounded by a Job Object (memory limit + kill-on-close) and a wall clock.
+  ReplyHeader Compile(uint32_t kind, bool reasoning, const std::string& spec, std::string& payload) {
+    std::lock_guard lock(mutex_);
+    payload.clear();
+    ReplyHeader reply;
+    reply.status = uint32_t(HelperStatus::kHelper);
+    if (vocab_path_.empty()) return reply;
+    const auto start = HelperClock::now();
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE in_r = nullptr, in_w = nullptr, out_r = nullptr, out_w = nullptr;
+    if (!CreatePipe(&in_r, &in_w, &sa, 0) || !CreatePipe(&out_r, &out_w, &sa, 0)) {
+      if (in_r) CloseHandle(in_r);
+      if (in_w) CloseHandle(in_w);
+      if (out_r) CloseHandle(out_r);
+      if (out_w) CloseHandle(out_w);
+      return reply;
+    }
+    SetHandleInformation(in_w, HANDLE_FLAG_INHERIT, 0);   // the worker must not inherit the write end of its stdin
+    SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);  // nor the read end of its stdout
+    const HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    if (job) {
+      JOBOBJECT_EXTENDED_LIMIT_INFORMATION jli{};
+      jli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+      jli.ProcessMemoryLimit = kHelperMemoryBytes;
+      SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jli, sizeof(jli));
+    }
+    const HANDLE null_h = CreateFileW(L"NUL", GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    const std::wstring exe = HelperExePath();
+    std::wstring cmd = L"\"" + exe + L"\" --compile \"" + ToWide(vocab_path_) + L"\"";
+    std::vector<wchar_t> argv(cmd.begin(), cmd.end());
+    argv.push_back(L'\0');
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = in_r;
+    si.hStdOutput = out_w;
+    si.hStdError = null_h ? null_h : GetStdHandle(STD_ERROR_HANDLE);
+    PROCESS_INFORMATION pi{};
+    const BOOL ok = CreateProcessW(exe.c_str(), argv.data(), nullptr, nullptr, TRUE, CREATE_SUSPENDED | CREATE_NO_WINDOW,
+                                   nullptr, nullptr, &si, &pi);
+    CloseHandle(in_r);  // the worker owns these ends now
+    CloseHandle(out_w);
+    if (!ok) {
+      CloseHandle(in_w);
+      CloseHandle(out_r);
+      if (null_h) CloseHandle(null_h);
+      if (job) CloseHandle(job);
+      return reply;
+    }
+    if (job) AssignProcessToJobObject(job, pi.hProcess);
+    ResumeThread(pi.hThread);
+    const uint32_t head[2] = {kind, uint32_t(reasoning)};
+    const uint64_t bytes = spec.size();
+    WritePipe(in_w, head, sizeof(head));
+    WritePipe(in_w, &bytes, sizeof(bytes));
+    WritePipe(in_w, spec.data(), spec.size());
+    CloseHandle(in_w);
+    // Read the worker's frame on a thread: the payload can outgrow the pipe buffer while the worker still runs.
+    std::string frame;
+    std::thread reader([&] {
+      char buffer[1 << 16];
+      for (;;) {
+        DWORD got = 0;
+        if (!::ReadFile(out_r, buffer, DWORD(sizeof(buffer)), &got, nullptr) || got == 0) break;
+        frame.append(buffer, size_t(got));
+      }
+    });
+    const DWORD wait = WaitForSingleObject(pi.hProcess, DWORD(kHelperDeadlineMs + 5000));
+    const bool timed_out = wait == WAIT_TIMEOUT;
+    if (timed_out) TerminateProcess(pi.hProcess, 0xC000027B);
+    reader.join();  // the worker's stdout closes on exit, so the reader sees EOF
+    CloseHandle(out_r);
+    DWORD exit_code = 1;
+    GetExitCodeProcess(pi.hProcess, &exit_code);
+    PROCESS_MEMORY_COUNTERS pmc{sizeof(pmc)};
+    GetProcessMemoryInfo(pi.hProcess, &pmc, sizeof(pmc));
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    if (job) CloseHandle(job);  // kill-on-close reaps any straggler
+    if (null_h) CloseHandle(null_h);
+    reply.wall_ms = uint32_t(std::chrono::duration_cast<std::chrono::milliseconds>(HelperClock::now() - start).count());
+    reply.max_rss_kb = uint64_t(pmc.PeakWorkingSetSize) / 1024;
+    HelperStatus status = HelperStatus::kCrash;
+    if (timed_out) status = HelperStatus::kTime;
+    else if (exit_code == DWORD(kExitMemory)) status = HelperStatus::kMemory;
+    else if (exit_code == 0 && frame.size() >= 12) {
+      uint32_t child_status;
+      uint64_t payload_bytes;
+      std::memcpy(&child_status, frame.data(), 4);
+      std::memcpy(&payload_bytes, frame.data() + 4, 8);
+      if (payload_bytes == frame.size() - 12 && child_status <= uint32_t(HelperStatus::kLoad)) {
+        status = HelperStatus(child_status);
+        if (status == HelperStatus::kOk) payload = frame.substr(12);
+      }
+    }
+    if (status == HelperStatus::kCrash && pmc.PeakWorkingSetSize > 0 &&
+        uint64_t(pmc.PeakWorkingSetSize) > kHelperMemoryBytes - (kHelperMemoryBytes >> 4))
+      status = HelperStatus::kMemory;  // an allocation failure on a worker thread ends in abort
+    reply.status = uint32_t(status);
+    reply.bytes = payload.size();
+    return reply;
+  }
+
+ private:
+  std::mutex mutex_;
+  std::string vocab_path_;
+};
+#endif  // _WIN32
 
 // The helper's start message: the vocabulary as the helper builds it (the same TokenizerInfo arguments).
 std::string InitMessage(const std::vector<std::string>& tokens, bool byte_level, int rows, int stop) {
@@ -639,6 +830,7 @@ std::string InitMessage(const std::vector<std::string>& tokens, bool byte_level,
 }  // namespace
 
 // ---- The helper's main loop ----
+#ifndef _WIN32
 int ConstraintHelperMain(int fd) {
   prctl(PR_SET_PDEATHSIG, SIGKILL);
   signal(SIGPIPE, SIG_IGN);
@@ -681,6 +873,76 @@ int ConstraintHelperMain(int fd) {
     if (!WriteAll(fd, &reply, sizeof(reply)) || !WriteAll(fd, payload.data(), payload.size())) return 0;
   }
 }
+#else
+// One compile in a worker process (crucible_grammar_helper.exe --compile <vocab-file>). The address-space limit,
+// the CPU limit and the parent-death kill are the Job Object's (set by the engine); here we only compile.
+// stdin: [kind u32][reasoning u32][specLen u64][spec]; stdout: [status u32][bytes u64][payload].
+int ConstraintHelperCompileWorker(const std::string& vocab_path) {
+  uint32_t head[2] = {0, 0};
+  uint64_t spec_len = 0;
+  if (!ReadAll(0, head, sizeof(head)) || !ReadValue(0, spec_len) || spec_len > kMaxSpecBytes) return 1;
+  std::string spec(size_t(spec_len), '\0');
+  if (!ReadAll(0, spec.data(), spec.size())) return 1;
+  std::ifstream vf(ToWide(vocab_path), std::ios::binary);
+  if (!vf) return 1;
+  uint32_t magic = 0, rows = 0, stop = 0, pad = 0;
+  uint64_t special_len = 0, ti_len = 0;
+  if (!vf.read(reinterpret_cast<char*>(&magic), 4) || magic != kVocabMagic ||
+      !vf.read(reinterpret_cast<char*>(&rows), 4) || !vf.read(reinterpret_cast<char*>(&stop), 4) ||
+      !vf.read(reinterpret_cast<char*>(&pad), 4) || !vf.read(reinterpret_cast<char*>(&special_len), 8) ||
+      special_len > (uint64_t(1) << 24))
+    return 1;
+  std::vector<uint8_t> special;
+  special.resize(size_t(special_len));
+  if (special_len && !vf.read(reinterpret_cast<char*>(special.data()), std::streamsize(special_len))) return 1;
+  if (!vf.read(reinterpret_cast<char*>(&ti_len), 8) || ti_len == 0 || ti_len > (uint64_t(1) << 34)) return 1;
+  std::string ti(size_t(ti_len), '\0');
+  if (!vf.read(ti.data(), std::streamsize(ti_len))) return 1;
+  std::optional<xgrammar::TokenizerInfo> info;
+  try {
+    auto parsed = xgrammar::TokenizerInfo::DeserializeJSON(ti);
+    if (auto* p = std::get_if<xgrammar::TokenizerInfo>(&parsed))
+      info.emplace(std::move(*p));
+    else
+      return 1;
+  } catch (const std::exception&) {
+    return 1;
+  }
+  uint32_t status = uint32_t(HelperStatus::kOk);
+  std::string payload;
+  try {
+    xgrammar::GrammarCompiler compiler(*info, 8, false);
+    const auto compiled = Compile(compiler, head[0], spec, head[1] != 0);
+    try {
+      CheckMatcher(compiled, int(rows), int(stop), special);
+    } catch (const std::bad_alloc&) {
+      throw;
+    } catch (const std::exception&) {
+      status = uint32_t(HelperStatus::kMatcher);
+    }
+    if (status == uint32_t(HelperStatus::kOk)) {
+      payload = EncodeGrammar(compiled);
+      if (payload.size() > kMaxGrammarBytes) {
+        status = uint32_t(HelperStatus::kTooBig);
+        payload.clear();
+      }
+    }
+  } catch (const std::bad_alloc&) {
+    _exit(kExitMemory);
+  } catch (const ConstraintError& error) {
+    status = uint32_t(HelperStatus::kSchema);
+    for (uint32_t s = 1; s <= uint32_t(HelperStatus::kLoad); ++s)
+      if (std::strcmp(error.what(), HelperMessage(HelperStatus(s))) == 0) status = s;
+  } catch (const std::exception&) {
+    status = uint32_t(head[0] == 2 ? HelperStatus::kTag : HelperStatus::kSchema);
+  }
+  const uint64_t bytes = payload.size();
+  if (!WriteAll(1, &status, sizeof(status)) || !WriteAll(1, &bytes, sizeof(bytes)) ||
+      !WriteAll(1, payload.data(), payload.size()))
+    return 1;
+  return 0;
+}
+#endif  // _WIN32
 
 // ---- The vocabulary, its cache and MakeConstraint ----
 struct ConstraintVocab {
@@ -766,8 +1028,13 @@ std::shared_ptr<ConstraintVocab> Build(const std::vector<std::string>& tokens, i
   try {
     xgrammar::TokenizerInfo info(tokens, byte_level ? xgrammar::VocabType::BYTE_LEVEL : xgrammar::VocabType::RAW,
                                  rows, std::vector<int32_t>{stop}, false);
+#ifdef _WIN32
+    const std::string vocab = WriteVocabFile(info, rows, stop, SpecialRows(tokens, rows, stop));
+    return std::make_shared<ConstraintVocab>(std::move(info), rows, stop, SpecialRows(tokens, rows, stop), vocab);
+#else
     return std::make_shared<ConstraintVocab>(std::move(info), rows, stop, SpecialRows(tokens, rows, stop),
                                              InitMessage(tokens, byte_level, rows, stop));
+#endif
   } catch (const ConstraintError&) {
     throw;
   } catch (const std::exception&) {

@@ -113,7 +113,7 @@ inline PrivateDirResult Readable(const StateFd& at, const std::filesystem::path&
 inline PrivateDirResult OpenPrivateDirectory(const std::filesystem::path& path, const PrivateDirRule& rule, bool make) {
   using private_dir_detail::Fail;
   if (!path.is_absolute()) return Fail(path.string() + " is not an absolute path.");
-  StateFd at(::open("/", O_PATH | O_DIRECTORY | O_CLOEXEC));
+  StateFd at(::openat(AT_FDCWD, "/", O_PATH | O_DIRECTORY | O_CLOEXEC));
   if (!at.Valid()) return Fail(std::string("/ cannot be opened (") + std::strerror(errno) + ").");
   std::filesystem::path shown = "/";
   bool made = false;

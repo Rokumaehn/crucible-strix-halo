@@ -100,7 +100,7 @@
     }
     const size_t extra = count > (int)sequences_.size() ? count - sequences_.size() : 0;
     size_t free, total;
-    HIP_OK(hipMemGetInfo(&free, &total));
+    crucible::DeviceMemoryInfo(free, total);
     // The measured R=1..8 plan sweep adds about 437 MB after engine construction.
     constexpr size_t kPlanReserveBytes = 512ull << 20;
     if (extra && (free <= kPlanReserveBytes || extra > (free - kPlanReserveBytes) / SequenceState::ServeBytes(ctx_, compact_state_, mtp_rows_))) {
@@ -174,7 +174,7 @@
     const auto host_available = AvailableHostMemory();
     if (!host_available) throw std::runtime_error("cannot read available host memory; batch admission is disabled");
     size_t device_free, device_total;
-    HIP_OK(hipMemGetInfo(&device_free, &device_total));
+    crucible::DeviceMemoryInfo(device_free, device_total);
     uint64_t added = 0, slots_state = 0, allocated = 0, first_slot = 0;
     std::vector<int> contexts;
     for (int slot = 0; slot < count; ++slot) contexts.push_back(SlotContext(slot, count, short_count, short_ctx));

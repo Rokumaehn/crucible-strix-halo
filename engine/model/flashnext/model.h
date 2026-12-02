@@ -803,7 +803,7 @@ class Loader {
     e.bf16 = true;
     std::fprintf(stderr, "PLE table on host: BF16, %llu bytes not resident, %zu segment(s), %s\n",
                  (unsigned long long)(uint64_t(rows) * kPleBf16RowBytes), e.host->Segments(),
-                 std::filesystem::path(path).filename().c_str());
+                 std::filesystem::path(path).filename().string().c_str());
   }
 
   // The shards stay in the checkpoint file; ple_host.h maps it read-only.

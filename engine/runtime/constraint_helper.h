@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string>
 
 namespace crucible {
 // The real bounds of one compile (the server's count limits in server/grammar_limits.py are a first filter).
@@ -71,4 +72,7 @@ inline constexpr const char* kBusyMessage = "constraint_busy: the grammar compil
 std::span<const unsigned char> ConstraintHelperImage();
 // The helper's main loop on the socket `fd` (constraint_helper_main.cc calls it). Returns the exit code.
 int ConstraintHelperMain(int fd);
+// Windows: one compile in a worker process (crucible_grammar_helper.exe --compile <vocab_file>). Reads the request on
+// stdin, writes the result on stdout, and returns the exit code. The Job Object set by the engine bounds its memory.
+int ConstraintHelperCompileWorker(const std::string& vocab_file);
 }  // namespace crucible

@@ -48,10 +48,18 @@ inline std::optional<uint64_t> HostMemoryFromMeminfo(const std::string& text) {
 }
 
 inline std::optional<uint64_t> AvailableHostMemory() {
+#if defined(_WIN32)
+  // No /proc/meminfo on Windows; the gfx1151 APU shares system RAM with the GPU,
+  // so physical availability (GlobalMemoryStatusEx) is the host-free reading.
+  unsigned long long avail = 0;
+  if (crucible_host_memory(&avail, nullptr)) return static_cast<uint64_t>(avail);
+  return std::nullopt;
+#else
   std::ifstream file("/proc/meminfo");
   std::ostringstream text;
   text << file.rdbuf();
   return HostMemoryFromMeminfo(text.str());
+#endif
 }
 
 // The reserve that start-time admission keeps free ("Memory before start"). The OS holds 8 GiB;

@@ -77,9 +77,9 @@ inline std::string CheckpointSha256(const std::filesystem::path& checkpoint) {
   std::vector<std::string> weights;
   std::error_code error;
   for (const auto& item : std::filesystem::directory_iterator(checkpoint, error)) {
-    const std::string name = item.path().filename();
+    const std::string name = item.path().filename().string();
     struct stat info{};
-    if (!name.ends_with(".safetensors") || ::stat(item.path().c_str(), &info) != 0) continue;
+    if (!name.ends_with(".safetensors") || ::crucible_stat(item.path().c_str(), &info) != 0) continue;
     weights.push_back(name + ":" + std::to_string(info.st_size) + ":" + std::to_string(info.st_mtim.tv_sec) + "." +
                       std::to_string(info.st_mtim.tv_nsec));
   }
@@ -106,7 +106,7 @@ inline std::vector<std::string> StateDiskSettings(char** environ_list, int prefi
     // checkpoint identity names its weight files, plus inode and ctime. touch -r can set the mtime of a
     // same-size replacement back; a rename then gives a new inode and an in-place rewrite a new ctime.
     if (struct stat info{}; entry.rfind("CRUCIBLE_PLE_BF16=", 0) == 0)
-      settings.push_back("ple_bf16_file=" + (::stat(entry.substr(18).c_str(), &info) != 0 ? std::string("-") :
+      settings.push_back("ple_bf16_file=" + (::crucible_stat(entry.substr(18).c_str(), &info) != 0 ? std::string("-") :
                          std::to_string(info.st_size) + ":" + std::to_string(info.st_mtim.tv_sec) + "." +
                          std::to_string(info.st_mtim.tv_nsec) + ":" + std::to_string(info.st_ino) + ":" +
                          std::to_string(info.st_ctim.tv_sec) + "." + std::to_string(info.st_ctim.tv_nsec)));
@@ -207,12 +207,12 @@ inline const char* StageName(StageState state) {
 class StateBounce {
  public:
   uint8_t* Get() {
-    if (!data_) data_.reset(static_cast<uint8_t*>(std::aligned_alloc(kStateAlign, SnapshotChunkPool::kChunkBytes)));
+    if (!data_) data_.reset(static_cast<uint8_t*>(crucible_aligned_alloc(kStateAlign, SnapshotChunkPool::kChunkBytes)));
     if (!data_) throw std::bad_alloc();
     return data_.get();
   }
  private:
-  struct Free { void operator()(uint8_t* p) const { std::free(p); } };
+  struct Free { void operator()(uint8_t* p) const { crucible_aligned_free(p); } };
   std::unique_ptr<uint8_t, Free> data_;
 };
 inline int StateWriteAll(int fd, const uint8_t* p, size_t n, uint64_t offset) {
@@ -236,9 +236,9 @@ inline int StateReadAll(int fd, uint8_t* p, size_t n, uint64_t offset) {
 // O_DIRECT where the filesystem supports it: page cache copies would double the memory traffic. Payload I/O uses only
 // StateBounce buffers (malloc pages), never the pinned chunks.
 inline int StateOpen(const std::filesystem::path& path, int flags, mode_t mode = 0600) {
-  const int fd = ::open(path.c_str(), flags | O_DIRECT | O_CLOEXEC, mode);
+  const int fd = ::openat(AT_FDCWD, path.c_str(), flags | O_DIRECT | O_CLOEXEC, mode);
   if (fd >= 0 || errno != EINVAL) return fd;
-  return ::open(path.c_str(), flags | O_CLOEXEC, mode);
+  return ::openat(AT_FDCWD, path.c_str(), flags | O_CLOEXEC, mode);
 }
 // The reason of a failed write step: "full", or "io errno=N" (the number only, for diagnosis).
 inline std::string StateIoReason(int error) {
@@ -783,7 +783,7 @@ class StateDisk {
   // ledger holds one line "YYYY-MM-DD BYTES", mode 0600. An I/O error keeps this process's own count.
   uint64_t LedgerAdd(uint64_t bytes) {
     const std::string today = options_.today();
-    const int fd = ::open((options_.root / "write-ledger").c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    const int fd = ::openat(AT_FDCWD, (options_.root / "write-ledger").c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) return bytes;
     struct Close { int fd; ~Close() { ::close(fd); } } closer{fd};
     if (::flock(fd, LOCK_EX) != 0) return bytes;
@@ -913,10 +913,10 @@ class StateDisk {
     };
     const int root_error = Walk(options_.root, [&](const std::filesystem::directory_entry& item) {
       std::error_code error;
-      const std::string name = item.path().filename();
+      const std::string name = item.path().filename().string();
       if (name == options_.directory || !item.is_directory(error) || item.is_symlink(error) ||
           !IdentityDirectory(name)) return;
-      const int fd = ::open((item.path() / ".lock").c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+      const int fd = ::openat(AT_FDCWD, (item.path() / ".lock").c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW);
       if (fd >= 0) {
         const bool held = ::flock(fd, LOCK_EX | LOCK_NB) != 0;
         ::close(fd);
@@ -928,7 +928,7 @@ class StateDisk {
       if (::lstat((item.path() / ".lock").c_str(), &info) == 0) other.used = info.st_mtim.tv_sec, any = other.lock = true;
       const int walk = Walk(item.path(), [&](const std::filesystem::directory_entry& file) {
         std::error_code file_error;
-        if (!StateFileName(file.path().filename()) || !file.is_regular_file(file_error) ||
+        if (!StateFileName(file.path().filename().string()) || !file.is_regular_file(file_error) ||
             ::lstat(file.path().c_str(), &info) != 0) return;
         other.bytes += uint64_t(info.st_size);
         ++other.files;
@@ -951,8 +951,8 @@ class StateDisk {
   // the bytes and files that really left, and with a failure the tier files that stay and the errno of the first one
   // (review state-cap M2). A failed folder waits kOtherRetrySeconds before the next try.
   bool RemoveOther(Other& other, const char* reason) {
-    const std::string name = other.path.filename();
-    const int fd = ::open((other.path / ".lock").c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+    const std::string name = other.path.filename().string();
+    const int fd = ::openat(AT_FDCWD, (other.path / ".lock").c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW);
     if (fd >= 0 && ::flock(fd, LOCK_EX | LOCK_NB) != 0) { ::close(fd); other.held = true; return false; }
     std::error_code error;
     if (fd < 0 && !std::filesystem::is_directory(other.path, error)) { other.held = true; return false; }
@@ -961,7 +961,7 @@ class StateDisk {
     uint64_t left = 0;  // tier files that did not leave
     const int walk = Walk(other.path, [&](const std::filesystem::directory_entry& file) {
       std::error_code file_error;
-      if (!StateFileName(file.path().filename()) || !file.is_regular_file(file_error)) return;
+      if (!StateFileName(file.path().filename().string()) || !file.is_regular_file(file_error)) return;
       struct stat info{};
       const uint64_t size = ::lstat(file.path().c_str(), &info) == 0 ? uint64_t(info.st_size) : 0;
       if (::unlink(file.path().c_str()) == 0) {
@@ -1029,7 +1029,7 @@ class StateDisk {
     PruneCounts counts;
     for (auto& other : others) {
       if (own + total + need <= options_.budget) break;
-      if (other.Empty() || OtherWaiting(other.path.filename())) continue;
+      if (other.Empty() || OtherWaiting(other.path.filename().string())) continue;
       if (!RemoveOther(other, "cap")) {
         total -= std::min(total, other.bytes);  // held now, or gone: it no longer counts
         continue;
@@ -1047,7 +1047,7 @@ class StateDisk {
 
   using Aligned = std::unique_ptr<uint8_t, void (*)(void*)>;
   static Aligned AlignedBytes(uint64_t bytes) {
-    Aligned p(static_cast<uint8_t*>(std::aligned_alloc(kStateAlign, StateRoundUp(bytes))), std::free);
+    Aligned p(static_cast<uint8_t*>(crucible_aligned_alloc(kStateAlign, StateRoundUp(bytes))), crucible_aligned_free);
     if (!p) throw std::bad_alloc();
     return p;
   }
@@ -1107,7 +1107,7 @@ class StateDisk {
     std::error_code error;
     std::vector<std::filesystem::path> states;
     for (const auto& item : std::filesystem::directory_iterator(dir_, error)) {
-      const std::string name = item.path().filename();
+      const std::string name = item.path().filename().string();
       if (!StateFileName(name) || !item.is_regular_file(error)) continue;
       if (name.ends_with(".state")) { states.push_back(item.path()); continue; }
       if (name.ends_with(".block")) {
@@ -1125,7 +1125,7 @@ class StateDisk {
     }
     std::vector<std::pair<std::filesystem::file_time_type, std::string>> order;
     for (const auto& path : states) {
-      const std::string name = path.filename();
+      const std::string name = path.filename().string();
       try {
         const Fd fd(StateOpen(path, O_RDONLY));
         if (fd.fd < 0) throw std::runtime_error("cannot open a state file");
@@ -1225,7 +1225,7 @@ class StateDisk {
   // file out of the index's name space now, and Unlink removes it later without the lock.
   void Doom(const std::string& name) {
     const auto dead = dir_ / (name + ".dead." + std::to_string(++dead_serial_));
-    if (::rename((dir_ / name).c_str(), dead.c_str()) == 0) doomed_.push_back(dead);
+    if (::crucible_rename((dir_ / name).c_str(), dead.c_str()) == 0) doomed_.push_back(dead);
   }
   // Holds mutex_. A block leaves when no state lists it and no read or write pins it.
   void DropIfUnused(const std::string& name) {
@@ -1461,7 +1461,7 @@ class StateDisk {
       if (const int error = WriteAligned(fd, BuildBlockHeader(header))) failed = StateIoReason(error);
     if (failed.empty() && ::fsync(fd) != 0) failed = StateIoReason(errno);
     ::close(fd);
-    if (failed.empty() && ::rename(temp.c_str(), (dir_ / name).c_str()) != 0) failed = StateIoReason(errno);
+    if (failed.empty() && ::crucible_rename(temp.c_str(), (dir_ / name).c_str()) != 0) failed = StateIoReason(errno);
     if (!failed.empty()) {
       std::error_code error;
       std::filesystem::remove(temp, error);
@@ -1507,7 +1507,7 @@ class StateDisk {
     }
     if (failed.empty() && ::fsync(fd) != 0) failed = StateIoReason(errno);
     ::close(fd);
-    if (failed.empty() && ::rename(temp.c_str(), (dir_ / meta.name).c_str()) != 0) failed = StateIoReason(errno);
+    if (failed.empty() && ::crucible_rename(temp.c_str(), (dir_ / meta.name).c_str()) != 0) failed = StateIoReason(errno);
     if (!failed.empty()) {
       std::error_code error;
       std::filesystem::remove(temp, error);
@@ -1515,7 +1515,7 @@ class StateDisk {
     return failed;
   }
   void SyncDirectory() const {
-    if (const int dir = ::open(dir_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); dir >= 0) { ::fsync(dir); ::close(dir); }
+    if (const int dir = ::openat(AT_FDCWD, dir_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); dir >= 0) { ::fsync(dir); ::close(dir); }
   }
   // A derived spill (SpillDerived): the digests of its trunk blocks [0, derive.blocks) from the base state on disk. The
   // base must have the same policy and storage mode, list those blocks, and each must have the size of the point's block
