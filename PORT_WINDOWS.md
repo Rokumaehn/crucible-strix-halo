@@ -13,7 +13,7 @@ server is being replaced by a native .NET server (see
 | M1 engine binary builds + runs on Windows | Done |
 | M2 grammar helper (xgrammar) on Windows | Done + verified |
 | Release `-O3` build | Done (default) |
-| M3 run inference on a gfx1151 box (real model) | Not done (no hardware/model here) |
+| M3 run inference on a gfx1151 box (real model) | Done on target (gen serial+spec, serial + batched) |
 | M4 server on Windows | Planned as a .NET port (`NET_SERVER_PLAN.md`) |
 
 ## Environment
@@ -77,6 +77,54 @@ must NOT include `<windows.h>`. Win32 implementations live in a host-only shim.
 - `engine/model/flashnext/model.h` - fixed a `%s`/`wchar_t*` printf warning.
 - `engine/switches.h` - works once compat provides a real `environ` global.
 
+## Runtime fixes for real inference (M3)
+
+Two engine bugs only surfaced once the model actually ran on a gfx1151 box. Both are
+Windows-specific and fixed in-tree.
+
+### 1. Device/host memory query on the APU (`hipMemGetInfo` reports free == 0)
+
+On the gfx1151 APU under Windows `hipMemGetInfo` returns `free == 0`, and `/proc/meminfo`
+does not exist, so the engine's memory-fit gates (`EnsureMtpCache`, batched stream setup,
+serve admission) all refused to allocate. Fixed with a cross-platform query:
+
+- `engine/compat/meminfo.h` - `crucible::DeviceMemoryInfo(free, total)`: on Windows reads
+  physical memory via `GlobalMemoryStatusEx` (an APU shares system RAM with the GPU);
+  elsewhere `hipMemGetInfo`. Honors the `CRUCIBLE_MEM_FREE_MIB` override (MiB; 0 = auto).
+- `engine/compat/win/compat_win.h` + `engine/compat/win32_shim.cpp` - `crucible_host_memory`
+  (`ullAvailPhys`/`ullTotalPhys`), also used by `AvailableHostMemory` in
+  `engine/runtime/batch_admission.h`.
+- Call sites switched to `DeviceMemoryInfo`: `engine/engine.hip` (`ReportMemory`,
+  `EnsureMtpCache`), `engine/runtime/batch_forward.h` (`ConfigureStreams`, `ServeAdmission`).
+- `engine/switches.h` - added `CRUCIBLE_MEM_FREE_MIB` (diagnostic testing valve).
+
+### 2. Lookahead prefetch helper deadlocks on Windows
+
+Decode launches a persistent prefetch kernel (`LookaheadKernel`) on a non-blocking side
+stream; it reads `s->progress` (written by the main kernels on stream 0) and is stopped by
+`s->active` (written by `LookaheadStopKernel` on stream 0). On Windows the first decode step
+hung (0% GPU, no error).
+
+Root cause (isolated with `tools/probe_streams.hip`): **the Windows HIP runtime does not make
+a device-memory write from a kernel on one stream visible to a concurrently-running kernel on
+another stream.** The helper can therefore neither prefetch nor observe its stop flag, so
+`Stop()`'s `hipStreamSynchronize(stream_)` deadlocks. Stream *concurrency* itself works; it is
+cross-stream *memory visibility* that is missing. Reproduced on gfx1103/TheRock as well as the
+gfx1151/Adrenalin target, so it is not driver-specific.
+
+Fix: `engine/exl3/lookahead.h` `Start()` never launches the helper under `#ifdef _WIN32`
+(`Init` still runs so the null-guarded writers stay valid). Linux keeps the prefetch.
+**Cost:** Windows decode loses the L2 prefetch, so decode tok/s is below Linux; correctness is
+unaffected and `CRUCIBLE_LOOKAHEAD` is inert on Windows.
+
+### Diagnostic probe
+
+`tools/probe_streams.hip` -> `probe_streams.exe` (built for gfx1151, run from the port folder).
+A/B test two-stream concurrency, C is a same-stream control, D/E test whether a persistent
+helper observes a stop flag written by another agent via a **device** flag (D) vs a
+**host-mapped** flag (E). On Windows: A/B concurrent, C serialized, **D stuck / E ok** (the
+smoking gun). Build lines are in the file header.
+
 ## Grammar helper (M2) - done + verified
 
 The grammar compiler (xgrammar) runs on network text, so it never runs in the engine
@@ -123,8 +171,11 @@ build time via `tools/vendor_patch.py` (the tree keeps the upstream file). The o
 
 ## Known limitations / not yet done
 
-- **No inference run here:** this machine is `gfx1103` without the ~107 GB model; the
-  engine compiles but has not been run end-to-end on a `gfx1151` box (M3).
+- **Inference verified on a gfx1151 target** (not on this `gfx1103` build box): `gen` serial
+  (`--spec 0`) and speculative (`--spec 7`), serial `serve`, and the **batched packed path**
+  (`gen --streams N` -> `ConfigureStreams` + `ForwardBatch`, the `MoeSgKernel` mode-12 verify
+  path) all run. The NDJSON batched `serve --streams` protocol itself is driven by the M4 server.
+- **Windows decode has no L2 prefetch** (lookahead helper disabled; see Runtime fixes above).
 - `hipcc` runs a wasteful default `gfx1103`/`gfx906` device pass on the host-only
   objects (harmless, slow). A `cl.exe` cleanup was considered, not done.
 - `socketpair` in the shim is a stub (`ENOSYS`); the engine does not use it.
@@ -142,3 +193,5 @@ build time via `tools/vendor_patch.py` (the tree keeps the upstream file). The o
 - Engine edits: `engine/runtime/state_{disk,root,private_dir}.h`,
   `engine/serve/{batched_serve,draft_tally}.h`, `engine/model/flashnext/model.h`,
   `engine/switches.h`.
+- M3 runtime fixes: `engine/compat/meminfo.h`, `engine/exl3/lookahead.h`,
+  `engine/runtime/batch_{admission,forward}.h`; probe `tools/probe_streams.hip`.

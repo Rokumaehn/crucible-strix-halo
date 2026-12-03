@@ -44,6 +44,35 @@ __global__ void SpinKernel(volatile int* stop, unsigned long long* burn) {
 // Finite kernel: writes a sentinel so we can confirm it actually executed.
 __global__ void FiniteKernel(int* out) { if (threadIdx.x == 0) *out = 42; }
 
+// --- scenario D/E: does a persistent helper observe a termination flag that is
+// cleared by a DIFFERENT agent than the one polling it? This mirrors the engine:
+// LookaheadStopKernel (stream 0) clears a DEVICE flag the helper (side stream)
+// polls with an AGENT-scope atomic. *kill is a host-mapped backstop so the probe
+// can always retire the helper and never hang.
+struct LAState { unsigned active; unsigned next; };  // same-struct fields, like the engine
+__global__ void SetActiveKernel(LAState* s, unsigned v) {
+  __hip_atomic_store(&s->active, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+}
+// Polls s->active (RELAXED, AGENT) and writes s->next every iteration, exactly
+// like LookaheadKernel. The same-struct write prevents the compiler hoisting the
+// active load, so a STUCK result is a real cross-kernel visibility failure, not a
+// codegen artifact.
+__global__ void DevHelperKernel(LAState* s, volatile int* kill, unsigned long long* burn) {
+  unsigned long long acc = threadIdx.x + 1, i = 1;
+  while (*kill == 0 &&
+         __hip_atomic_load(&s->active, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) == 1u) {
+    if (threadIdx.x == 0) atomicAdd(&s->next, 1u);
+    for (int k = 0; k < 65536; ++k) acc += (unsigned long long)k * i++;
+  }
+  if (burn) *burn = acc;
+}
+__global__ void HostHelperKernel(volatile int* active, volatile int* kill, unsigned long long* burn) {
+  unsigned long long acc = threadIdx.x + 1, i = 1;
+  while (*kill == 0 && *active == 1)
+    for (int k = 0; k < 65536; ++k) acc += (unsigned long long)k * i++;
+  if (burn) *burn = acc;
+}
+
 static double NowMs() {
   using namespace std::chrono;
   static const auto epoch = steady_clock::now();
@@ -105,6 +134,56 @@ static void Report(const char* label, const Result& r) {
   std::fflush(stdout);
 }
 
+// device_flag=true  -> helper polls a DEVICE flag cleared by a kernel on stream 0
+//                      (D, mirrors the engine's LookaheadStopKernel).
+// device_flag=false -> helper polls a host-mapped flag cleared by the host (E, control).
+// Returns true if the helper exited (flag observed) before the timeout.
+static bool RunFlagScenario(const char* label, bool device_flag, int blocks, double timeout_ms) {
+  int* h_kill = nullptr; int* d_kill = nullptr;
+  CK(hipHostMalloc((void**)&h_kill, sizeof(int), hipHostMallocMapped));
+  CK(hipHostGetDevicePointer((void**)&d_kill, h_kill, 0)); *h_kill = 0;
+
+  int* h_active = nullptr; int* d_active_host = nullptr;
+  CK(hipHostMalloc((void**)&h_active, sizeof(int), hipHostMallocMapped));
+  CK(hipHostGetDevicePointer((void**)&d_active_host, h_active, 0));
+
+  LAState* d_state = nullptr; CK(hipMalloc(&d_state, sizeof(LAState)));
+  CK(hipMemset(d_state, 0, sizeof(LAState)));
+  unsigned long long* d_burn = nullptr; CK(hipMalloc(&d_burn, sizeof(unsigned long long)));
+  hipStream_t side; CK(hipStreamCreateWithFlags(&side, hipStreamNonBlocking));
+
+  if (device_flag) {
+    SetActiveKernel<<<1, 1>>>(d_state, 1u); CK(hipStreamSynchronize(0));   // active=1 (device)
+    DevHelperKernel<<<blocks, 256, 0, side>>>(d_state, d_kill, d_burn);    // helper polls DEVICE flag
+  } else {
+    *h_active = 1;                                                          // host sets flag
+    HostHelperKernel<<<blocks, 256, 0, side>>>((volatile int*)d_active_host, d_kill, d_burn);
+  }
+  CK(hipGetLastError());
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));  // let the helper get running
+
+  if (device_flag) { SetActiveKernel<<<1, 1>>>(d_state, 0u); CK(hipGetLastError()); }  // Stop on stream 0
+  else             { *h_active = 0; }                                                     // host clears flag
+
+  const double t0 = NowMs();
+  bool exited = false;
+  for (;;) {
+    if (hipStreamQuery(side) == hipSuccess) { exited = true; break; }
+    if (NowMs() - t0 > timeout_ms) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  *h_kill = 1; hipStreamSynchronize(side);  // always retire the helper
+
+  if (exited) std::printf("  %-24s helper EXITED in %6.1f ms -> flag OBSERVED\n", label, NowMs() - t0);
+  else        std::printf("  %-24s helper STUCK (>%.0f ms) -> flag NOT observed\n", label, timeout_ms);
+  std::fflush(stdout);
+
+  hipStreamDestroy(side); hipFree(d_state); hipFree(d_burn);
+  hipFreeHost(h_kill); hipFreeHost(h_active);
+  return exited;
+}
+
 int main(int argc, char** argv) {
   _putenv_s("HSA_USERPTR_FOR_PAGED_MEM", "0");
   _putenv_s("HSA_USE_SVM", "0");
@@ -145,11 +224,23 @@ int main(int argc, char** argv) {
          RunScenario(main_c, spin_blocks, timeout_ms, /*same_stream=*/true));
   hipStreamDestroy(main_c);
 
+  // D/E: can a persistent helper observe a termination flag cleared by another
+  // agent? D = device flag cleared by a stream-0 kernel (engine's Stop path);
+  // E = host-mapped flag cleared by the host (control).
+  std::printf("\n");
+  bool d_ok = RunFlagScenario("D device-flag stop", /*device_flag=*/true, spin_blocks, timeout_ms);
+  bool e_ok = RunFlagScenario("E host-flag stop", /*device_flag=*/false, spin_blocks, timeout_ms);
+
   std::printf("\nInterpretation:\n");
-  std::printf("  B CONCURRENT but A SERIALIZED => avoiding stream 0 helps; the\n");
-  std::printf("    stream-0 refactor could keep lookahead on Windows.\n");
-  std::printf("  Both SERIALIZED => this driver cannot run two streams at once;\n");
-  std::printf("    disable the lookahead helper on Windows (safe, perf cost only).\n");
+  std::printf("  D NOT observed + E observed => the driver does not propagate\n");
+  std::printf("    device-scope atomics between concurrent kernels; the lookahead\n");
+  std::printf("    helper can neither prefetch nor be stopped on Windows -> disable it.\n");
+  std::printf("  D observed => device-scope atomics work; the engine hang is elsewhere.\n");
+  std::printf("  (A/B/C above test stream concurrency; D/E test cross-kernel flags.)\n");
+  std::printf("\nVERDICT: %s\n",
+              (!d_ok && e_ok) ? "disable lookahead on Windows (device-scope atomics broken)"
+              : d_ok          ? "device-scope atomics OK -> keep investigating, lookahead may be keepable"
+                              : "unexpected (both stuck)");
   CK(hipDeviceSynchronize());
   return 0;
 }

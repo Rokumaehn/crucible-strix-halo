@@ -142,7 +142,21 @@ class LookaheadRunner {
     HIP_OK(hipEventCreateWithFlags(&ready_,hipEventDisableTiming));
   }
   void Start(RowPolicy policy) {
-    running_=state_ && policy.blocks!=0;
+#ifdef _WIN32
+    // The Windows HIP runtime does not make a device-memory write from a kernel
+    // on one stream visible to a concurrently-running kernel on another stream
+    // (reproduced: a persistent helper never observes a flag cleared by a kernel
+    // on stream 0, while a host-mapped flag is observed). The helper relies on
+    // exactly that cross-stream visibility for s->progress (from the main
+    // kernels) and s->active (from LookaheadStopKernel), so on Windows it can
+    // neither prefetch nor be stopped, and Stop()'s hipStreamSynchronize(stream_)
+    // then deadlocks the first decode step. Keep Init (g_lookahead stays valid
+    // for the null-guarded writers) but never launch the helper here.
+    (void)policy;
+    running_ = false;
+#else
+    running_ = state_ && policy.blocks != 0;
+#endif
     if (!running_) return;
     LookaheadResetKernel<<<1,1>>>(state_,size_t(policy.mib)<<20);
     HIP_OK(hipEventRecord(ready_,0));
