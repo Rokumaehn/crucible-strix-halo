@@ -188,6 +188,17 @@ Implement the Jinja2 subset the Qwen `chat_template.jinja` uses:
     draft stats, and the optimal scheduler (the C# driver is correct-but-simple).
 - **M4.2** HTTP/SSE + OpenAI `/v1/chat/completions` + `/v1/completions`
   (non-stream -> stream) end-to-end vs `crucible.exe`.
+  - *Status:* **core happy-path** done (`Server.Http`: `ChatService` validate->encode->drive->respond,
+    `ResponseBuilder` OpenAI bodies + SSE chunks, `Program` endpoints + error mapping). Covers model
+    check, messages/prompt, `max_tokens`, sampling, `stream` + `stream_options.include_usage`, `stop`,
+    `return_token_ids`, unknown-field/range rejection. 5 `ChatServiceTests` (non-stream body, stream
+    frame sequence, `include_usage`, text-completion, mid-stream engine-error) run against
+    `fake_engine.py` + the real `C:\qwen` tokenizer/template; 8 `HttpHostTests` (`WebApplicationFactory`)
+    cover the ASP.NET pipeline itself - routing, JSON parsing, SSE content-type, 400/404 error mapping,
+    and the no-engine 503 (`ChatService` is registered in DI and resolved via `GetService`). Full suite
+    79/79. Deferred to later
+    milestones: tools, thinking split, structured output, logprobs, vision, RA-8 injection hardening.
+    Real `crucible.exe` end-to-end still pending the gfx1151 target.
 - **M4.3** Tokenizer + template integration (real prompts, cache/shared-prefix token math).
 - **M4.4** Tools + thinking split + stop sequences.
 - **M4.5** Structured output (`response_format`/`json_schema`/`structural_tag`) vs the
