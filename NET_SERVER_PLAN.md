@@ -172,6 +172,12 @@ Implement the Jinja2 subset the Qwen `chat_template.jinja` uses:
 - **M4.1** `Server.Engine` serial + batch `op` dialects, tested against **ported fake
   engines** (`server/tests/fake_engine.py`, `fake_batch_engine.py`,
   `fake_replay_engine.py`) - no GPU needed.
+  - *Status:* serial dialect done (`SerialEngineBackend`, 8 tests) and the **core** batch
+    dialect done (`BatchedEngineBackend`: `open`/`prefill`/`step`/`verify_step`/`spec_step`/
+    `close`/`ping`, `batch_end` framing, `request_id`+`slot_generation` correlation, open
+    rejection, admission refusal - 9 tests vs `fake_batch_engine.py`). Deferred batch modes:
+    state-disk/`stage`, tiers, slot checkpoints, image slices, dead ends, interleaved prefill,
+    draft stats, and the optimal scheduler (the C# driver is correct-but-simple).
 - **M4.2** HTTP/SSE + OpenAI `/v1/chat/completions` + `/v1/completions`
   (non-stream -> stream) end-to-end vs `crucible.exe`.
 - **M4.3** Tokenizer + template integration (real prompts, cache/shared-prefix token math).
