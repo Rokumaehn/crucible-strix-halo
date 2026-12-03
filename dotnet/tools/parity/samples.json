@@ -1,0 +1,22 @@
+[
+  "Hello, world!",
+  "I don't know — really?",
+  "café naïve résumé",
+  "你好，世界",
+  "😀 emoji test 🚀",
+  "line1\nline2\n\nline4",
+  "tabs\tand  double  spaces",
+  "<|im_start|>system\nhello<|im_end|>\n",
+  "<tool_call><function=x><\/function><\/tool_call>",
+  "def f(x): return x*2  # code",
+  "The value is 42 and 3.14 or 1,000.",
+  "Łódź Gdańsk Żółw",
+  "İstanbul ı ğ",
+  "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "  leading and trailing  ",
+  "mixed 你好 world café 😀 42",
+  "",
+  "   ",
+  "a\n\n\nb",
+  "ß ΣΊς όσος"
+]

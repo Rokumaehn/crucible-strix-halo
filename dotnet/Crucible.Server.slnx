@@ -1,0 +1,12 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Server.Engine/Server.Engine.csproj" />
+    <Project Path="src/Server.Http/Server.Http.csproj" />
+    <Project Path="src/Server.Model/Server.Model.csproj" />
+    <Project Path="src/Server.Templates.Jinja/Server.Templates.Jinja.csproj" />
+    <Project Path="src/Server.Tokens/Server.Tokens.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Server.Tests/Server.Tests.csproj" />
+  </Folder>
+</Solution>

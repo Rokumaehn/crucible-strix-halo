@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <ItemGroup>
+    <ProjectReference Include="..\Server.Engine\Server.Engine.csproj" />
+    <ProjectReference Include="..\Server.Tokens\Server.Tokens.csproj" />
+    <ProjectReference Include="..\Server.Templates.Jinja\Server.Templates.Jinja.csproj" />
+    <ProjectReference Include="..\Server.Model\Server.Model.csproj" />
+  </ItemGroup>
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+
+</Project>

@@ -18,7 +18,7 @@ reimplements its behavior in .NET; it does **not** wrap or embed Python.
 | Motivation | **Performance** (HTTP concurrency, JSON, scheduler loop - see sec.3) |
 | Scope | **Full** feature set, **phased** (Phase 1 then Phase 2, sec.7) |
 | Model family | **Qwen only** (Hy4-flash branches dropped) |
-| Tokenizer | **`Microsoft.ML.Tokenizers`** (translate `tokenizer.json`) |
+| Tokenizer | **`Tokenizers.DotNet`** (Rust-backed; loads `tokenizer.json` directly -> exact ID parity) |
 | Chat templates | **Own Jinja2-subset engine** (`Server.Templates.Jinja`) |
 | Vision | **Magick.NET** (`Magick.NET-Q16-x64`) |
 | Publish | **Framework-dependent** (`--self-contained false`), Windows service |
@@ -97,7 +97,7 @@ reimplements its behavior in .NET; it does **not** wrap or embed Python.
   endpoint + `IHostApplicationLifetime`.
 
 ### Packages
-- `Microsoft.ML.Tokenizers` (tokenizer)
+- `Tokenizers.DotNet` + `Tokenizers.DotNet.runtime.win-x64` (tokenizer; Rust-backed, exact parity)
 - `Magick.NET-Q16-x64` (vision, Phase 2)
 - Jinja: none (own engine)
 
@@ -128,19 +128,28 @@ reimplements its behavior in .NET; it does **not** wrap or embed Python.
 ## 6. The two hard components
 
 ### 6.1 Tokenizer (`Server.Tokens`)
-Parse `tokenizer.json` and reproduce the HF pipeline **exactly** (IDs must match):
-- **normalizer** (NFC / Sequence),
-- **pre-tokenizer** (ByteLevel / Sequence + the GPT-4 Split regex),
-- **BPE** (vocab + merges, `byte_fallback` for unknown UTF-8),
-- **added / special tokens** (`im_start`, `im_end`, `endoftext`, `tool_call`,
-  `/tool_call`, vision pads) with correct IDs,
-- **decoder** (byte-level -> text) plus an **incremental** decoder that buffers partial
-  UTF-8 across tokens (replaces `tokenizers.decoders.DecodeStream`),
-- **content special-token handling** (`content_tokens.py`): special-token strings in
-  client content encoded as text, with per-turn "remember" of which were model-written.
+Backend: **`Tokenizers.DotNet`** (+ `Tokenizers.DotNet.runtime.win-x64`) - a P/Invoke wrapper
+around the *same* Rust `tokenizers` engine the Python server uses, so it loads
+`tokenizer.json` directly and yields **identical IDs**. The checkpoint pipeline (what the Rust
+lib runs for `C:\qwen\tokenizer.json`) is:
+- **normalizer** NFC,
+- **pre-tokenizer** Sequence: `Split` with the GPT-4 regex (`\p{L}\p{M}\p{N}`, Isolated) then
+  `ByteLevel` (`add_prefix_space=false`, `trim_offsets=false`, `use_regex=false`),
+- **BPE** (vocab 248044, 247587 merges; no dropout/unk/prefix/suffix, `byte_fallback=false`),
+- **added / special tokens** (33; `endoftext`=248044, `im_start`=248045, `im_end`=248046,
+  `tool_call`=248058, `/tool_call`=248059, `</think>`=248069, vision pads) matched whole
+  (`normalized=false`),
+- **decoder** ByteLevel (`errors=replace`).
+
+We still own, on top of the backend:
+- an **incremental** decoder that buffers partial UTF-8 across tokens (replaces
+  `tokenizers.decoders.DecodeStream`),
+- **content special-token handling** (`content_tokens.py`): special-token strings in client
+  content encoded as text, with per-turn "remember" of which were model-written.
 
 Assert the Qwen special-ID table on load (fail fast on a mismatched checkpoint).
-**Fallback if parity/perf fails:** P/Invoke the Rust `tokenizers` lib via a small C shim.
+**Fallback:** if the binding ever blocks a needed call, hand-roll the pipeline in C# (~600
+LOC); parity is guaranteed by the oracle diff either way.
 
 ### 6.2 Jinja engine (`Server.Templates.Jinja`)
 Implement the Jinja2 subset the Qwen `chat_template.jinja` uses:
@@ -200,7 +209,8 @@ Implement the Jinja2 subset the Qwen `chat_template.jinja` uses:
 
 ## 9. Risks
 
-1. **Tokenizer ID parity** (ML.Tokenizers vs HF) - highest; mandatory; fallback = P/Invoke Rust.
+1. **Tokenizer ID parity** - largely retired: `Tokenizers.DotNet` runs the same Rust engine as
+   the Python server. Residual risk is the binding's API surface, not the IDs.
 2. **Jinja template fidelity** - building a correct subset; risk on template features.
 3. **Structured-grammar byte-parity** - must match what the engine's xgrammar accepts.
 4. **Vision pixel parity** (PIL vs Magick) - quality only, not correctness.
@@ -209,11 +219,14 @@ Implement the Jinja2 subset the Qwen `chat_template.jinja` uses:
 
 ---
 
-## 10. Kickoff inputs (needed to start coding)
-- Qwen **checkpoint dir** with `tokenizer.json`, `tokenizer_config.json`,
-  `chat_template.jinja` (or embedded `chat_template`).
-- **Engine exe** path (`build\crucible.exe`) + the `serve` flags to expose.
-- **Host/port**, API-key policy, allowed hosts.
+## 10. Kickoff inputs (locked)
+- **Checkpoint/tokenizer:** `C:\qwen` (`tokenizer.json`, `tokenizer_config.json`,
+  `chat_template.jinja`); `Qwen2Tokenizer`, `model_max_length` 262144.
+- **Engine exe:** `build\crucible.exe` (on the target, next to the server).
+- **Surface:** host `0.0.0.0`, port `8790`, no API key, allow-all hosts, ctx `262144`,
+  4 streams. (Open to the network - trusted LAN only.)
+- **Topology:** server runs on the gfx1151 target next to `crucible.exe`; develop/test on the
+  gfx1103 build box with fake engines, real e2e on the target.
 
 ## 11. Effort
 Full scope, one engineer: roughly **several weeks to a couple of months**, dominated by
