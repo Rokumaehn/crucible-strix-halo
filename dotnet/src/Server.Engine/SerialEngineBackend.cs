@@ -192,6 +192,12 @@ public sealed class SerialEngineBackend : IDisposable
         {
             StopOutput(job); // RA-6: the consumer stalled; end its output so the engine is freed
         }
+        catch (OperationCanceledException) when (job.IsCancelled)
+        {
+            // The consumer is gone (cancelled or timed out): drop the rest of this job's output. The worker
+            // still drains the job to its terminal event, so the next request starts clean -- the resident
+            // worker's rule in backend.py.
+        }
         catch (ChannelClosedException)
         {
         }

@@ -24,6 +24,7 @@
     <ProjectReference Include="..\..\src\Server.Model\Server.Model.csproj" />
     <ProjectReference Include="..\..\src\Server.Tokens\Server.Tokens.csproj" />
     <ProjectReference Include="..\..\src\Server.Templates.Jinja\Server.Templates.Jinja.csproj" />
+    <ProjectReference Include="..\..\src\Server.Thinking\Server.Thinking.csproj" />
     <ProjectReference Include="..\..\src\Server.Http\Server.Http.csproj" />
   </ItemGroup>
 

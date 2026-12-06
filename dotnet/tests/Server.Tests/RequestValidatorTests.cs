@@ -55,10 +55,12 @@ public class RequestValidatorTests
     }
 
     [Fact]
-    public void Tools_Are_Not_Supported_Yet()
+    public void Empty_Tools_Are_Accepted()
     {
-        var error = ChatError("""{"messages":[{"role":"user","content":"hi"}],"tools":[]}""");
-        Assert.Contains("tools is not supported", error.Message);
+        var r = Chat("""{"messages":[{"role":"user","content":"hi"}],"tools":[]}""");
+        Assert.Empty(r.Tools);
+        Assert.Equal("auto", r.ToolChoice);
+        Assert.True(r.ParallelToolCalls);
     }
 
     [Fact]
@@ -200,8 +202,10 @@ public class RequestValidatorTests
     {
         Assert.Throws<ApiError>(() => Completion("""{"prompt":""}"""));
         Assert.Contains("Use prompt for completion", CompletionError("""{"messages":[{"role":"user","content":"hi"}]}""").Message);
-        // tools is not in the accepted field set yet, so unknown-field rejection wins for completion too.
-        Assert.Contains("tools is not supported", CompletionError("""{"prompt":"hi","tools":[]}""").Message);
+        // Tool fields are known but chat-only, so completion names the policy rather than an unknown field.
+        var error = CompletionError("""{"prompt":"hi","tools":[]}""");
+        Assert.Equal("Tool fields are supported by chat completions only.", error.Message);
+        Assert.Equal("tools", error.Param);
     }
 
     private static ApiError CompletionError(string json)

@@ -13,13 +13,6 @@ namespace Server.Tests;
 [Collection("engine-sequential")]
 public class ChatServiceTests
 {
-    private static readonly string[] FakeVars =
-    [
-        "FAKE_ENGINE_MODE", "FAKE_CONTEXT", "FAKE_DELAY", "FAKE_REQUEST_LOG", "FAKE_PIXEL_LOG",
-        "FAKE_CHANGE_TOKEN", "FAKE_REJECT_TOKEN", "FAKE_REJECT_TEXT", "FAKE_LINE_LIMIT",
-        "FAKE_NO_LINE_BYTES", "FAKE_NO_CACHE_TAIL", "FAKE_ABLATE_REQUEST",
-    ];
-
     private static string RepoRoot()
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);
@@ -50,7 +43,7 @@ public class ChatServiceTests
 
     private static Harness Build(Dictionary<string, string?>? vars = null)
     {
-        foreach (var name in FakeVars) Environment.SetEnvironmentVariable(name, null);
+        FakeEngineEnv.Clear();
         Environment.SetEnvironmentVariable("FAKE_CONTEXT", "256");
         Environment.SetEnvironmentVariable("FAKE_DELAY", "0");
         foreach (var (name, value) in vars ?? []) Environment.SetEnvironmentVariable(name, value);
@@ -69,9 +62,8 @@ public class ChatServiceTests
     public async Task NonStream_Chat_Body_Shape()
     {
         using var h = Build();
-        var request = Chat("""{"messages":[{"role":"user","content":"hi"}],"max_tokens":5,"return_token_ids":true}""");
-        var ids = h.Service.Prepare(request);
-        var body = RoundTrip(await h.Service.CompleteAsync(request, ids));
+        var plan = h.Service.Prepare(Chat("""{"messages":[{"role":"user","content":"hi"}],"max_tokens":5,"return_token_ids":true}"""));
+        var body = RoundTrip(await h.Service.CompleteAsync(plan.Request, plan.Ids));
 
         Assert.Equal("chat.completion", body.RootElement.GetProperty("object").GetString());
         Assert.Equal("qwen", body.RootElement.GetProperty("model").GetString());
@@ -85,9 +77,9 @@ public class ChatServiceTests
         Assert.Equal(choice.GetProperty("message").GetProperty("content").GetString(), h.Tokenizer.Tokenizer.Decode(tokenIds));
 
         var usage = body.RootElement.GetProperty("usage");
-        Assert.Equal(ids.Length, usage.GetProperty("prompt_tokens").GetInt32());
+        Assert.Equal(plan.Ids.Length, usage.GetProperty("prompt_tokens").GetInt32());
         Assert.Equal(5, usage.GetProperty("completion_tokens").GetInt32());
-        Assert.Equal(ids.Length + 5, usage.GetProperty("total_tokens").GetInt32());
+        Assert.Equal(plan.Ids.Length + 5, usage.GetProperty("total_tokens").GetInt32());
     }
 
     [Fact]
@@ -96,13 +88,13 @@ public class ChatServiceTests
         using var h = Build();
         var json = """{"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"stream":true}""";
 
-        var plain = Chat(json);
-        var nonStream = RoundTrip(await h.Service.CompleteAsync(plain, h.Service.Prepare(plain)));
+        var plainPlan = h.Service.Prepare(Chat(json));
+        var nonStream = RoundTrip(await h.Service.CompleteAsync(plainPlan.Request, plainPlan.Ids));
         var expected = nonStream.RootElement.GetProperty("choices")[0].GetProperty("message").GetProperty("content").GetString()!;
 
-        var request = Chat(json);
+        var streamPlan = h.Service.Prepare(Chat(json));
         var frames = new List<string>();
-        await foreach (var frame in h.Service.StreamFramesAsync(request, h.Service.Prepare(request)))
+        await foreach (var frame in h.Service.StreamFramesAsync(streamPlan.Request, streamPlan.Ids))
             frames.Add(frame);
 
         Assert.Equal("data: [DONE]\n\n", frames[^1]);
@@ -129,9 +121,9 @@ public class ChatServiceTests
     public async Task Stream_Include_Usage_Emits_Usage_Frame()
     {
         using var h = Build();
-        var request = Chat("""{"messages":[{"role":"user","content":"hi"}],"max_tokens":3,"stream":true,"stream_options":{"include_usage":true}}""");
+        var plan = h.Service.Prepare(Chat("""{"messages":[{"role":"user","content":"hi"}],"max_tokens":3,"stream":true,"stream_options":{"include_usage":true}}"""));
         var frames = new List<string>();
-        await foreach (var frame in h.Service.StreamFramesAsync(request, h.Service.Prepare(request)))
+        await foreach (var frame in h.Service.StreamFramesAsync(plan.Request, plan.Ids))
             frames.Add(frame);
 
         var chunks = frames[..^1].Select(f => JsonDocument.Parse(f["data: ".Length..^2])).ToArray();
@@ -145,8 +137,8 @@ public class ChatServiceTests
     public async Task NonStream_Completion_Text_Shape()
     {
         using var h = Build();
-        var request = Completion("""{"prompt":"hi","max_tokens":4}""");
-        var body = RoundTrip(await h.Service.CompleteAsync(request, h.Service.Prepare(request)));
+        var plan = h.Service.Prepare(Completion("""{"prompt":"hi","max_tokens":4}"""));
+        var body = RoundTrip(await h.Service.CompleteAsync(plan.Request, plan.Ids));
 
         Assert.Equal("text_completion", body.RootElement.GetProperty("object").GetString());
         var choice = body.RootElement.GetProperty("choices")[0];
@@ -163,11 +155,11 @@ public class ChatServiceTests
             lastPromptId = probe.Encode(request)[^1]; // the fake rejects when the last prompt id matches
 
         using var h = Build(new() { ["FAKE_REJECT_TOKEN"] = lastPromptId.ToString() });
-        var ids = h.Service.Prepare(request);
+        var plan = h.Service.Prepare(request);
 
         var error = await Assert.ThrowsAsync<ApiError>(async () =>
         {
-            await foreach (var _ in h.Service.StreamFramesAsync(request, ids)) { }
+            await foreach (var _ in h.Service.StreamFramesAsync(plan.Request, plan.Ids)) { }
         });
         Assert.Equal(EngineMessages.EngineRejected, error.Message);
     }

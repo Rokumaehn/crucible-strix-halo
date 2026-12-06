@@ -14,7 +14,7 @@ server is being replaced by a native .NET server (see
 | M2 grammar helper (xgrammar) on Windows | Done + verified |
 | Release `-O3` build | Done (default) |
 | M3 run inference on a gfx1151 box (real model) | Done on target (gen serial+spec, serial + batched) |
-| M4 server on Windows | Planned as a .NET port (`NET_SERVER_PLAN.md`) |
+| M4 server on Windows | .NET port under way - chat/completions, SSE streaming, thinking split and tool calls landed (suite 275/275); see [`NET_SERVER_PLAN.md`](NET_SERVER_PLAN.md) sec.7 |
 
 ## Environment
 
@@ -179,8 +179,13 @@ build time via `tools/vendor_patch.py` (the tree keeps the upstream file). The o
 - `hipcc` runs a wasteful default `gfx1103`/`gfx906` device pass on the host-only
   objects (harmless, slow). A `cl.exe` cleanup was considered, not done.
 - `socketpair` in the shim is a stub (`ENOSYS`); the engine does not use it.
-- The Python server is not ported; the .NET server is planned
-  (`NET_SERVER_PLAN.md`).
+- The Python server is only partly replaced. `dotnet/` serves `/v1/chat/completions` and
+  `/v1/completions` (non-stream and SSE) with the thinking split, think-cap continuation, stop
+  sequences and OpenAI tool calls, developed against `server/tests/fake_engine.py` on this build
+  box. Not started: structured output, logprobs, vision, the Anthropic `/v1/messages` and Responses
+  adapters, cache/shared-prefix token math, metrics/log lines, and hosting (CLI, API keys, host
+  allow-list, Windows service). No real `crucible.exe` run yet - see [`E2E_GFX1151.md`](E2E_GFX1151.md).
+  Detail in [`NET_SERVER_PLAN.md`](NET_SERVER_PLAN.md) sec.7.
 
 ## Key files
 
@@ -195,3 +200,7 @@ build time via `tools/vendor_patch.py` (the tree keeps the upstream file). The o
   `engine/switches.h`.
 - M3 runtime fixes: `engine/compat/meminfo.h`, `engine/exl3/lookahead.h`,
   `engine/runtime/batch_{admission,forward}.h`; probe `tools/probe_streams.hip`.
+- M4 .NET server: `dotnet/Crucible.Server.slnx`, `dotnet/src/Server.{Http,Engine,Model,Tokens,
+  Templates.Jinja,Thinking}`, `dotnet/tests/Server.Tests`. Parity oracles and their goldens live in
+  `dotnet/tools/parity/`: `jinja_oracle.py` -> `py_jinja.json` (Jinja context) and
+  `template_oracle.py` -> `py_template.json` (the real Python `ChatTemplate`, prompts included).

@@ -57,10 +57,12 @@ static async Task HandleAsync(HttpContext http, ChatService? service, bool chat)
         var started = false;
         try
         {
-            var request = chat
+            var validated = chat
                 ? RequestValidator.ValidateChat(document.RootElement, service.Model)
                 : RequestValidator.ValidateCompletion(document.RootElement, service.Model);
-            var ids = service.Prepare(request); // encode before any bytes go out
+            var plan = service.Prepare(validated); // encode before any bytes go out
+            var request = plan.Request;             // the effective request: fitted count, thinking skip
+            var ids = plan.Ids;
 
             if (!request.Stream)
             {

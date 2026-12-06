@@ -21,15 +21,16 @@ public static class RequestValidator
     private static readonly string[] BudgetFields =
         ["max_thinking_tokens", "thinking_budget_tokens", "thinking_budget", "thinking_token_budget"];
 
-    // The accepted top-level fields for the core subset. tools/tool_choice/parallel_tool_calls/
-    // response_format/logprobs/top_logprobs are intentionally absent (rejected as unsupported).
+    // The accepted top-level fields. response_format/logprobs/top_logprobs are intentionally absent
+    // (rejected as unsupported until their milestones); tools/tool_choice/parallel_tool_calls are now accepted.
     private static readonly HashSet<string> RequestFields = new(StringComparer.Ordinal)
     {
         "model", "messages", "prompt", "max_tokens", "max_completion_tokens", "temperature", "n",
         "stream", "stream_options", "spec", "enable_thinking", "reasoning_effort", "chat_template_kwargs",
         "max_thinking_tokens", "thinking_budget_tokens", "thinking_budget", "thinking_token_budget",
         "return_token_ids", "top_k", "top_p", "min_p", "seed", "draft_q", "draft_head",
-        "mtp_prefix", "draft_adapt", "cache_control", "stop", "crucible_metrics",
+        "mtp_prefix", "draft_adapt", "cache_control", "tools", "tool_choice", "parallel_tool_calls",
+        "stop", "crucible_metrics",
     };
 
     public static Request ValidateChat(JsonElement body, string model, ServerDefaults? defaults = null, int vocab = QwenIds.Vocab)
@@ -80,18 +81,32 @@ public static class RequestValidator
 
         string? promptText = null;
         int[]? promptIds = null;
-        IReadOnlyList<JsonElement> messages = [];
+        IReadOnlyList<object?> messages = [];
+        IReadOnlyList<object?> tools = [];
+        object? choice = "auto";
+        var parallel = true;
         if (kind == "chat")
         {
+            var toolsProp = Prop(body, "tools");
+            var toolsValue = toolsProp is { } tp && tp.ValueKind != JsonValueKind.Null ? JsonFromElement.From(tp) : null;
+            tools = ToolRequests.ValidateTools(toolsValue ?? new List<object?>());
+            var choiceProp = Prop(body, "tool_choice");
+            var choiceValue = choiceProp is { } cp && cp.ValueKind != JsonValueKind.Null ? JsonFromElement.From(cp) : null;
+            choice = ToolRequests.ValidateChoice(choiceValue ?? "auto", tools);
+            parallel = Boolean(body, "parallel_tool_calls", true);
             if (Has(body, "prompt"))
                 throw new ApiError("Use messages for chat requests.", "prompt");
-            messages = ValidateMessages(Prop(body, "messages"));
+            var messagesProp = Prop(body, "messages");
+            var messagesValue = messagesProp is { } mp && mp.ValueKind != JsonValueKind.Null
+                ? JsonFromElement.From(mp)
+                : null;
+            messages = ToolRequests.ChatMessages(messagesValue);
         }
         else
         {
             foreach (var field in new[] { "tools", "tool_choice", "parallel_tool_calls" })
                 if (Has(body, field))
-                    throw new ApiError("Tool fields are supported by chat completions only.", field);
+                    throw new ApiError("Tool fields are supported by chat completions only.", "tools");
             if (Has(body, "messages"))
                 throw new ApiError("Use prompt for completion requests.", "messages");
             (promptText, promptIds) = ValidatePrompt(Prop(body, "prompt"), vocab);
@@ -115,6 +130,9 @@ public static class RequestValidator
             PromptText = promptText,
             PromptIds = promptIds,
             Messages = messages,
+            Tools = tools,
+            ToolChoice = choice,
+            ParallelToolCalls = parallel,
             Temperature = temperature,
             TopK = topK,
             TopP = topP,
@@ -216,38 +234,6 @@ public static class RequestValidator
             throw new ApiError("The thinking budget fields disagree.", keys);
         }
         return (int)values.Values.First();
-    }
-
-    private static IReadOnlyList<JsonElement> ValidateMessages(JsonElement? value)
-    {
-        if (value is null || value.Value.ValueKind != JsonValueKind.Array) return [];
-        var messages = new List<JsonElement>();
-        foreach (var message in value.Value.EnumerateArray())
-        {
-            if (message.ValueKind != JsonValueKind.Object)
-                throw new ApiError("Each message must be an object.", "messages");
-            if (!message.TryGetProperty("role", out var role) || role.ValueKind != JsonValueKind.String)
-                throw new ApiError("Each message needs a string role.", "messages");
-            if (message.TryGetProperty("content", out var content) && content.ValueKind != JsonValueKind.Null)
-                ValidateContent(content);
-            messages.Add(message);
-        }
-        return messages;
-    }
-
-    private static void ValidateContent(JsonElement content)
-    {
-        if (content.ValueKind == JsonValueKind.String) return;
-        if (content.ValueKind != JsonValueKind.Array)
-            throw new ApiError("Message content must be text or a list of text blocks.", "messages");
-        foreach (var item in content.EnumerateArray())
-        {
-            var ok = item.ValueKind == JsonValueKind.Object
-                     && item.TryGetProperty("type", out var type) && type.ValueKind == JsonValueKind.String && type.GetString() == "text"
-                     && item.TryGetProperty("text", out var text) && text.ValueKind == JsonValueKind.String;
-            if (!ok)
-                throw new ApiError("Only text message content is supported. Images and video are not supported.", "messages");
-        }
     }
 
     private static (string? text, int[]? ids) ValidatePrompt(JsonElement? value, int vocab)

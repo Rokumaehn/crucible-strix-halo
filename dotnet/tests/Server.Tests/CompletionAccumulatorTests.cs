@@ -56,7 +56,8 @@ public class CompletionAccumulatorTests : IDisposable
     {
         var request = Chat("""{"messages":[{"role":"user","content":"hi"}]}""");
         var accumulator = new CompletionAccumulator(_tokenizer, request, promptCount: 0);
-        Assert.Equal("", accumulator.OnToken(QwenIds.ImEnd));
+        // A stop id decodes to nothing and emits nothing (the request is not streaming).
+        Assert.Null(accumulator.OnToken(QwenIds.ImEnd));
         var result = accumulator.OnDone(Done("stop"));
 
         Assert.Equal("", result.Content);

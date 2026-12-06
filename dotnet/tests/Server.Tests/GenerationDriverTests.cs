@@ -12,13 +12,6 @@ namespace Server.Tests;
 [Collection("engine-sequential")]
 public class GenerationDriverTests
 {
-    private static readonly string[] FakeVars =
-    [
-        "FAKE_ENGINE_MODE", "FAKE_CONTEXT", "FAKE_DELAY", "FAKE_REQUEST_LOG", "FAKE_PIXEL_LOG",
-        "FAKE_CHANGE_TOKEN", "FAKE_REJECT_TOKEN", "FAKE_REJECT_TEXT", "FAKE_LINE_LIMIT",
-        "FAKE_NO_LINE_BYTES", "FAKE_NO_CACHE_TAIL", "FAKE_ABLATE_REQUEST",
-    ];
-
     private static string RepoRoot()
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);
@@ -33,7 +26,7 @@ public class GenerationDriverTests
 
     private static void SetFakeEnv(Dictionary<string, string?> vars)
     {
-        foreach (var name in FakeVars) Environment.SetEnvironmentVariable(name, null);
+        FakeEngineEnv.Clear();
         foreach (var (name, value) in vars) Environment.SetEnvironmentVariable(name, value);
     }
 
@@ -54,7 +47,7 @@ public class GenerationDriverTests
         var driver = new GenerationDriver(backend, tokenizer);
 
         var request = Chat("""{"messages":[{"role":"user","content":"hi"}],"max_tokens":5}""");
-        var result = await driver.CompleteAsync(request, [1, 2, 3]);
+        var result = await driver.CompleteAsync(request, [1, 2, 3], null);
 
         Assert.Equal([4, 5, 6, 7, 8], result.Ids);
         Assert.Equal(5, result.CompletionTokens);
@@ -74,7 +67,7 @@ public class GenerationDriverTests
         var driver = new GenerationDriver(backend, tokenizer);
 
         var request = Chat("""{"messages":[{"role":"user","content":"hi"}],"max_tokens":5}""");
-        var result = await driver.CompleteAsync(request, [QwenIds.ImStart]); // next token is im_end (a stop id)
+        var result = await driver.CompleteAsync(request, [QwenIds.ImStart], null); // next token is im_end (a stop id)
 
         Assert.Equal([QwenIds.ImEnd], result.Ids);
         Assert.Equal(1, result.CompletionTokens);
@@ -92,7 +85,7 @@ public class GenerationDriverTests
         var driver = new GenerationDriver(backend, tokenizer);
 
         var request = Chat("""{"messages":[{"role":"user","content":"hi"}],"max_tokens":5}""");
-        var error = await Assert.ThrowsAsync<ApiError>(() => driver.CompleteAsync(request, [1, 2, 3]));
+        var error = await Assert.ThrowsAsync<ApiError>(() => driver.CompleteAsync(request, [1, 2, 3], null));
         Assert.Equal(EngineMessages.EngineRejected, error.Message);
     }
 }

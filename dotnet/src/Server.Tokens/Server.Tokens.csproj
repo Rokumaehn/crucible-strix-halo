@@ -3,6 +3,7 @@
   <ItemGroup>
     <ProjectReference Include="..\Server.Model\Server.Model.csproj" />
     <ProjectReference Include="..\Server.Templates.Jinja\Server.Templates.Jinja.csproj" />
+    <ProjectReference Include="..\Server.Thinking\Server.Thinking.csproj" />
   </ItemGroup>
 
   <ItemGroup>

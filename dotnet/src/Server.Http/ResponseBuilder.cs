@@ -2,9 +2,9 @@ using Server.Model;
 
 namespace Server.Http;
 
-// Builds the OpenAI response bodies and streaming chunks (server/response.py, core: no tools, no
-// thinking split, no metrics). Bodies are ordered dictionaries serialized as-is; OpenAI clients read
-// by key, so insertion order is cosmetic.
+// Builds the OpenAI response bodies and streaming chunks (server/response.py, core: no structured output,
+// no server-log metrics). Bodies are ordered dictionaries serialized as-is; OpenAI clients read by key, so
+// insertion order is cosmetic.
 public static class ResponseBuilder
 {
     public static string NewId(string kind) => (kind == "chat" ? "chatcmpl-" : "cmpl-") + Guid.NewGuid().ToString("N");
@@ -26,7 +26,7 @@ public static class ResponseBuilder
         };
     }
 
-    private static Dictionary<string, object?> Usage(CompletionResult result)
+    private static Dictionary<string, object?> Usage(CompletionResult result, Request request)
     {
         var usage = new Dictionary<string, object?>(StringComparer.Ordinal)
         {
@@ -36,6 +36,25 @@ public static class ResponseBuilder
         };
         if (result.CachedTokens is { } cached)
             usage["prompt_tokens_details"] = new Dictionary<string, object?>(StringComparer.Ordinal) { ["cached_tokens"] = cached };
+        // response.py finish(): reasoning details when thinking ran, else the plan's skip marker.
+        if (request.Kind == "chat" && request.EnableThinking)
+        {
+            var details = new Dictionary<string, object?>(StringComparer.Ordinal) { ["reasoning_tokens"] = result.ReasoningTokens };
+            if (result.Closed is { } closed)
+            {
+                details["reasoning_closed_at"] = closed.Tokens;
+                details["reasoning_closed_by"] = closed.By;
+            }
+            usage["completion_tokens_details"] = details;
+        }
+        else if (request.ThinkingSkippedBy is { } skippedBy)
+            usage["completion_tokens_details"] = new Dictionary<string, object?>(StringComparer.Ordinal) { ["reasoning_skipped_by"] = skippedBy };
+        // response.py finish(): a reply whose output was not valid calls says so, with its fixed reason code.
+        if (result.ToolFallback)
+        {
+            usage["tool_call_fallback"] = true;
+            usage["tool_call_invalid"] = result.ToolInvalid;
+        }
         return usage;
     }
 
@@ -48,14 +67,21 @@ public static class ResponseBuilder
             ["stop_reason"] = result.StopReason,
         };
         if (request.Kind == "chat")
-            choice["message"] = new Dictionary<string, object?>(StringComparer.Ordinal) { ["role"] = "assistant", ["content"] = result.Content };
+        {
+            var message = new Dictionary<string, object?>(StringComparer.Ordinal) { ["role"] = "assistant", ["content"] = result.Content };
+            // The stripped reasoning of a thinking turn; absent entirely when thinking is off.
+            if (result.ReasoningContent is { } reasoning) message["reasoning_content"] = reasoning;
+            // A reply that parsed as tool calls carries them beside its prose (which may be null).
+            if (result.ToolCalls is { Count: > 0 } calls) message["tool_calls"] = calls;
+            choice["message"] = message;
+        }
         else
             choice["text"] = result.Content;
         if (request.ReturnTokenIds) choice["token_ids"] = result.Ids;
 
         var body = Base(id, created, model, request, stream: false);
         body["choices"] = new List<object> { choice };
-        body["usage"] = Usage(result);
+        body["usage"] = Usage(result, request);
         return body;
     }
 
@@ -74,14 +100,49 @@ public static class ResponseBuilder
         return body;
     }
 
-    public static Dictionary<string, object?> ContentChunk(string id, long created, string model, Request request, string text, int tokenId)
+    public static Dictionary<string, object?> ContentChunk(string id, long created, string model, Request request, string text, int? tokenId)
     {
         var choice = new Dictionary<string, object?>(StringComparer.Ordinal) { ["index"] = 0, ["finish_reason"] = null };
         if (request.Kind == "chat")
             choice["delta"] = new Dictionary<string, object?>(StringComparer.Ordinal) { ["content"] = text };
         else
             choice["text"] = text;
-        if (request.ReturnTokenIds) choice["token_id"] = tokenId;
+        // The answer half of an end-tag token carries no second token ID (response.py token()).
+        if (request.ReturnTokenIds && tokenId.HasValue) choice["token_id"] = tokenId.Value;
+
+        var body = Base(id, created, model, request, stream: true);
+        body["choices"] = new List<object> { choice };
+        if (request.IncludeUsage) body["usage"] = null;
+        return body;
+    }
+
+    // A streaming reasoning delta (response.py reasoning()): chat only - thinking is a chat control.
+    public static Dictionary<string, object?> ReasoningChunk(string id, long created, string model, Request request, string text, int? tokenId)
+    {
+        var choice = new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["index"] = 0,
+            ["finish_reason"] = null,
+            ["delta"] = new Dictionary<string, object?>(StringComparer.Ordinal) { ["reasoning_content"] = text },
+        };
+        if (request.ReturnTokenIds && tokenId.HasValue) choice["token_id"] = tokenId.Value;
+
+        var body = Base(id, created, model, request, stream: true);
+        body["choices"] = new List<object> { choice };
+        if (request.IncludeUsage) body["usage"] = null;
+        return body;
+    }
+
+    // A streaming tool-call delta (response.py chunk()): one per piece the parser released, with no token ID.
+    public static Dictionary<string, object?> ToolChunk(string id, long created, string model, Request request,
+        Dictionary<string, object?> delta)
+    {
+        var choice = new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["index"] = 0,
+            ["finish_reason"] = null,
+            ["delta"] = delta,
+        };
 
         var body = Base(id, created, model, request, stream: true);
         body["choices"] = new List<object> { choice };
@@ -110,7 +171,7 @@ public static class ResponseBuilder
     {
         var body = Base(id, created, model, request, stream: true);
         body["choices"] = new List<object>();
-        body["usage"] = Usage(result);
+        body["usage"] = Usage(result, request);
         return body;
     }
 }

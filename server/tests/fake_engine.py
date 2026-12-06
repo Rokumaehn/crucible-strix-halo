@@ -40,6 +40,13 @@ line_limit = int(os.environ.get("FAKE_LINE_LIMIT", "0"))
 # copies an older engine, which enforces the limit but does not report it.
 if line_limit and os.environ.get("FAKE_NO_LINE_BYTES") != "1": ready["line_bytes"] = line_limit
 print(json.dumps(ready), flush=True)
+# FAKE_TOKENS: comma-separated token-id scripts, one per request separated by ";" (the C# parity tests drive
+# thinking/tool splits and think-cap continuations with it; the last script repeats). Without it the engine
+# echoes the generated sequence last_prompt_id + 1, + 2, ... FAKE_FINISH works the same way.
+scripts = [[int(value) for value in part.split(",") if value.strip()]
+           for part in os.environ.get("FAKE_TOKENS", "").split(";")] if os.environ.get("FAKE_TOKENS", "").strip() else []
+finishes = [value for value in os.environ.get("FAKE_FINISH", "").split(";") if value.strip()]
+requests_seen = 0
 for line in sys.stdin:
     if line_limit and len(line) - 1 > line_limit:
         print(json.dumps(dict(event="error", error="request exceeds the serve JSON-line limit")), flush=True)
@@ -61,13 +68,19 @@ for line in sys.stdin:
     if mode == "unexpected-event":
         print(json.dumps(dict(event="other")), flush=True)
         continue
-    token = request["ids"][-1] + 1
+    # FAKE_TOKENS / FAKE_FINISH: per-request scripts parsed above; the last entry repeats.
+    requests_seen += 1
+    index = min(requests_seen - 1, len(scripts) - 1) if scripts else 0
+    scripted = scripts[index] if scripts else []
+    tokens = scripted[:request["max_tokens"]] if scripted else [request["ids"][-1] + 1 + i
+                                                                for i in range(request["max_tokens"])]
+    finish_reason = finishes[min(requests_seen - 1, len(finishes) - 1)] if finishes else "length"
     count = 0
-    for index in range(request["max_tokens"]):
+    for token in tokens:
         time.sleep(delay)
-        print(json.dumps(dict(event="token", id=token + index)), flush=True)
+        print(json.dumps(dict(event="token", id=token)), flush=True)
         count += 1
-        if token + index in request["stop_ids"]:
+        if token in request["stop_ids"]:
             break
     print(json.dumps(dict(event="done", prompt_tokens=len(request["ids"]), completion_tokens=count,
-                          finish_reason="length")), flush=True)
+                          finish_reason=finish_reason)), flush=True)

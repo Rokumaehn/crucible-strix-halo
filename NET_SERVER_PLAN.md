@@ -85,6 +85,12 @@ reimplements its behavior in .NET; it does **not** wrap or embed Python.
 | `Server.Observability` | `metrics.py`, `timings.py`, `draft_*.py`, `leak_canary.py` | `crucible_turn`/`decode`/`error` log lines; `fcntl` -> `FileStream`/no-op |
 | `Server.Hosting` | `__main__.py`, `api_key.py`, `hosts.py`, `sd_notify.py`, `memory_fit.py`, `rope.py`, `update_check.py` | CLI/config, API keys, host allow-list, watchdog, Windows service |
 
+> **As built so far:** six projects exist - `Server.Http`, `Server.Engine`, `Server.Model`,
+> `Server.Tokens`, `Server.Templates.Jinja`, `Server.Thinking`. The tool modules planned for
+> `Server.Tools` landed in **`Server.Model`** instead (they are pure validation/parsing over the
+> request's `object?` convention, with no HTTP or engine dependency), and `Server.Structured`,
+> `Server.Vision`, `Server.Observability` and `Server.Hosting` are not started.
+
 ### .NET 10 stack and primitives
 - `Microsoft.NET.Sdk.Web` host; class libraries for the rest.
 - Kestrel (async, IOCP) for HTTP/SSE; SSE via direct `HttpContext.Response` body writes
@@ -166,6 +172,14 @@ Implement the Jinja2 subset the Qwen `chat_template.jinja` uses:
 
 ## 7. Phasing and milestones
 
+> **Current state (working tree, uncommitted):** solution builds clean (0 warnings) and the
+> suite is **275/275**. Landed since M4.2: the thinking split and think-cap continuation
+> (M4.4), and the whole tool stack - schema/work budget, request validation, call frame and
+> invoke scanners, call parse/stream/output, tool rendering into the chat template, tool-history
+> normalization, and the HTTP/SSE wiring (M4.3 partial, M4.4 nearly complete). Still open in
+> M4.4: the end-of-turn guard and the server-log metric lines. Structured output, logprobs,
+> vision, RA-8 content tokens, and cache/shared-prefix token math are not started.
+
 ### Phase 1 - usable Qwen OpenAI server (chat + stream + tools + structured)
 - **M4.0** Tokenizer (`Microsoft.ML.Tokenizers` <-> `tokenizer.json`) + Jinja engine.
   Build first; everything depends on them. (Manual spot-check of IDs/renders advised.)
@@ -196,11 +210,44 @@ Implement the Jinja2 subset the Qwen `chat_template.jinja` uses:
     `fake_engine.py` + the real `C:\qwen` tokenizer/template; 8 `HttpHostTests` (`WebApplicationFactory`)
     cover the ASP.NET pipeline itself - routing, JSON parsing, SSE content-type, 400/404 error mapping,
     and the no-engine 503 (`ChatService` is registered in DI and resolved via `GetService`). Full suite
-    79/79. Deferred to later
+    79/79 at that point. Deferred to later
     milestones: tools, thinking split, structured output, logprobs, vision, RA-8 injection hardening.
     Real `crucible.exe` end-to-end still pending the gfx1151 target.
 - **M4.3** Tokenizer + template integration (real prompts, cache/shared-prefix token math).
+  - *Status:* **partial.** The real `C:\qwen` tokenizer and `chat_template.jinja` drive every prompt:
+    `ModelTokenizer.RenderChat` renders messages, tools, `tool_choice`, `enable_thinking` and
+    `reasoning_effort`, and the rendered prompt round-trips through encode/decode. Tool rendering is
+    verified byte-for-byte against the *real* Python `server.template.ChatTemplate` (not just the Jinja
+    context) by a second oracle, `dotnet/tools/parity/template_oracle.py` -> `py_template.json`, over 14
+    scenarios in `template_scenarios.json` (`ModelTokenizerTests.Rendered_Chat_Prompt_Matches_Oracle`):
+    tool blocks, `tool_choice` none/required/named (including the system instruction it injects), a
+    function's `strict` flag, non-ASCII descriptions, schema value kinds, and four tool-history shapes.
+    Not ported: cache/shared-prefix token math (`prefix_marks.py`) and RA-8 content-token injection.
 - **M4.4** Tools + thinking split + stop sequences.
+  - *Status:* **nearly complete** - everything but the end-of-turn guard.
+    - *Thinking split* (`Server.Thinking`): `ThinkSplitter` separates reasoning from answer with the
+      end-tag token charged to reasoning; `CompletionAccumulator` runs decode -> split -> client stop
+      filter in that fixed order, and `ResponseBuilder` emits `reasoning_content` plus
+      `usage.completion_tokens_details.reasoning_tokens`.
+    - *Think cap*: `ThinkBudget.Cap` bounds a thinking reply, `MarkClosed` force-closes the block at the
+      cap, and `GenerationDriver` submits a continuation job (or `ResumeBounded` picks the answer up when
+      the model closed its own block first). `fake_engine.py` gained `;`-separated per-request
+      `FAKE_TOKENS`/`FAKE_FINISH` so one script can drive both jobs.
+    - *Stop sequences*: `StopFilter` holds back a partial match and reports `stop_reason`; an end-of-turn
+      token ends the reply without a second token ID.
+    - *Tools* (all in `Server.Model`, not a separate `Server.Tools` project): `JsonValue` (the `object?`
+      convention, `json_value`, `history_arguments`), `WorkBudget`, `ToolSchema`, `ToolRequests`
+      (definitions, choices, and history normalization), `ToolFrame`/`ToolInvoke` (the two call grammars),
+      `ToolCalls`/`ToolCallStream`/`ToolOutput` (parse, stream deltas, fallback and unchecked codes), and
+      the HTTP wiring in `CompletionAccumulator`/`GenerationDriver`/`ResponseBuilder`/`ChatService`
+      (`message.tool_calls`, `finish_reason: "tool_calls"`, streaming tool deltas,
+      `usage.tool_call_fallback`/`tool_call_invalid`). Tests: `JsonValueTests`, `WorkBudgetTests`,
+      `ToolSchemaTests`, `ToolRequestTests`, `ToolFrameTests`, `ToolInvokeTests`, `ToolCallsTests`,
+      `ToolCallStreamTests`, `ToolOutputTests`, `ToolHistoryTests` (35) and `ToolHttpTests` (5).
+    - *Remaining*: the end-of-turn guard (`response.calls_from_reasoning` / `tool_output.open_call`,
+      which keeps an end-of-turn token as text inside an open call and recovers calls the model wrote in
+      its reasoning), and the server-log metric lines (`metrics.fallback_line` / `tool_pass_line`) - the
+      C# side has no metrics module yet, so only the client-visible usage fields are wired.
 - **M4.5** Structured output (`response_format`/`json_schema`/`structural_tag`) vs the
   already-ported xgrammar helper.
 - **M4.6** Hosting: CLI/config, API keys, host allow-list, watchdog, framework-dependent

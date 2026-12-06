@@ -14,10 +14,10 @@ public sealed record ServerDefaults(
     bool MaxTokensAll = false);
 
 // The validated request (server/api.py Request), core happy-path subset: chat/completion, prompt or
-// messages, the count, sampling, thinking prompt controls, streaming, stop, and the engine knobs.
-// Tools, structured output, logprobs, and vision are added in their own milestones.
-// Messages and PromptIds borrow from the parsed request body: keep its JsonDocument alive for the
-// request's lifetime.
+// messages, the count, sampling, thinking prompt controls, streaming, stop, the engine knobs, and the
+// OpenAI tool definitions/choice plus their conversation history. Structured output, logprobs, and vision
+// are added in their own milestones. PromptIds borrows from the parsed request body: keep its JsonDocument
+// alive for the request's lifetime.
 public sealed record Request
 {
     public required string Kind { get; init; }              // "chat" or "completion"
@@ -33,12 +33,24 @@ public sealed record Request
     public bool? PreserveThinking { get; init; }
     public string? EffortWord { get; init; }
     public int? ThinkingBudget { get; init; }
+    // Server-set marker (never from a client): "min_thinking_tokens" when the plan served a thinking
+    // request with thinking off because the close limit left no room. Reported as reasoning_skipped_by.
+    public string? ThinkingSkippedBy { get; init; }
 
     public bool ReturnTokenIds { get; init; }
 
     public string? PromptText { get; init; }                // completion: text prompt
     public int[]? PromptIds { get; init; }                  // completion: token-ID prompt
-    public IReadOnlyList<JsonElement> Messages { get; init; } = [];
+    // Normalized history messages (each a convention dict {role, content, reasoning_content, ...}) exactly as
+    // tool_requests.chat_messages returns them, so they no longer borrow from the parsed request body.
+    public IReadOnlyList<object?> Messages { get; init; } = [];
+
+    // Normalized tool definitions (each a convention dict {type:"function", function:{name,...,parameters}}),
+    // the validated tool_choice (a string "auto"/"none"/"required" or {type:"function",function:{name}}), and
+    // the parallel_tool_calls flag. Completion requests carry no tools: empty list, "auto", and true.
+    public IReadOnlyList<object?> Tools { get; init; } = [];
+    public object? ToolChoice { get; init; } = "auto";
+    public bool ParallelToolCalls { get; init; } = true;
 
     public double Temperature { get; init; }
     public int TopK { get; init; }

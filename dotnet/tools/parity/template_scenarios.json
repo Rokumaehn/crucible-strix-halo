@@ -1,0 +1,184 @@
+[
+  {
+    "name": "tools_auto",
+    "body": {
+      "max_tokens": 128,
+      "enable_thinking": false,
+      "messages": [ { "role": "user", "content": "Weather in Paris?" } ],
+      "tools": [ { "type": "function", "function": { "name": "get_weather", "description": "Get the weather",
+        "parameters": { "type": "object", "properties": { "city": { "type": "string", "description": "City name" } },
+          "required": [ "city" ] } } } ]
+    }
+  },
+  {
+    "name": "tools_none",
+    "body": {
+      "max_tokens": 128,
+      "enable_thinking": false,
+      "messages": [ { "role": "user", "content": "Weather in Paris?" } ],
+      "tool_choice": "none",
+      "tools": [ { "type": "function", "function": { "name": "get_weather", "description": "Get the weather",
+        "parameters": { "type": "object", "properties": { "city": { "type": "string" } } } } } ]
+    }
+  },
+  {
+    "name": "tools_required",
+    "body": {
+      "max_tokens": 128,
+      "enable_thinking": false,
+      "messages": [ { "role": "user", "content": "Weather in Paris?" } ],
+      "tool_choice": "required",
+      "tools": [ { "type": "function", "function": { "name": "get_weather", "description": "Get the weather",
+        "parameters": { "type": "object", "properties": { "city": { "type": "string" } }, "required": [ "city" ] } } } ]
+    }
+  },
+  {
+    "name": "tools_named",
+    "body": {
+      "max_tokens": 128,
+      "enable_thinking": false,
+      "messages": [ { "role": "user", "content": "Weather in Paris?" } ],
+      "tool_choice": { "type": "function", "function": { "name": "get_weather" } },
+      "tools": [ { "type": "function", "function": { "name": "get_weather", "description": "Get the weather",
+        "parameters": { "type": "object", "properties": { "city": { "type": "string" } } } } } ]
+    }
+  },
+  {
+    "name": "tools_system_required",
+    "body": {
+      "max_tokens": 128,
+      "enable_thinking": false,
+      "messages": [ { "role": "system", "content": "You are helpful." }, { "role": "user", "content": "Hi" } ],
+      "tool_choice": "required",
+      "tools": [ { "type": "function", "function": { "name": "get_weather", "description": "Get the weather",
+        "parameters": { "type": "object", "properties": { "city": { "type": "string" } } } } } ]
+    }
+  },
+  {
+    "name": "tools_strict",
+    "body": {
+      "max_tokens": 128,
+      "enable_thinking": false,
+      "messages": [ { "role": "user", "content": "Read a file." } ],
+      "tools": [ { "type": "function", "function": { "name": "read", "description": "Read a file", "strict": true,
+        "parameters": { "type": "object", "properties": { "path": { "type": "string" }, "offset": { "type": "integer" } },
+          "required": [ "path" ], "additionalProperties": false } } } ]
+    }
+  },
+  {
+    "name": "tools_unicode",
+    "body": {
+      "max_tokens": 128,
+      "enable_thinking": false,
+      "messages": [ { "role": "user", "content": "café 你好" } ],
+      "tools": [ { "type": "function", "function": { "name": "saluer", "description": "Dire « bonjour » à quelqu'un 🎉",
+        "parameters": { "type": "object", "properties": { "nom": { "type": "string", "description": "Le nom — ok" } } } } } ]
+    }
+  },
+  {
+    "name": "tools_schema_kinds",
+    "body": {
+      "max_tokens": 128,
+      "enable_thinking": false,
+      "messages": [ { "role": "user", "content": "Fill the form." } ],
+      "tools": [ { "type": "function", "function": { "name": "form", "description": "A form",
+        "parameters": { "type": "object",
+          "properties": {
+            "count": { "type": "integer", "minimum": 0, "maximum": 10 },
+            "ratio": { "type": "number", "default": 1.5 },
+            "flag": { "type": "boolean" },
+            "nothing": { "type": "null" },
+            "tags": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+            "choice": { "enum": [ "a", "b" ] },
+            "either": { "anyOf": [ { "type": "string" }, { "type": "integer" } ] },
+            "nested": { "type": "object", "properties": { "deep": { "type": "string" } } },
+            "fixed": true
+          },
+          "required": [ "count" ] } } } ]
+    }
+  },
+  {
+    "name": "tools_two_and_default_parameters",
+    "body": {
+      "max_tokens": 128,
+      "enable_thinking": false,
+      "messages": [ { "role": "user", "content": "Do two things." } ],
+      "tools": [
+        { "type": "function", "function": { "name": "ping", "description": "Ping" } },
+        { "type": "function", "function": { "name": "pong", "description": "Pong",
+          "parameters": { "type": "object", "properties": { "delay": { "type": "number" } } } } }
+      ]
+    }
+  },
+  {
+    "name": "tools_with_thinking",
+    "body": {
+      "max_tokens": 128,
+      "enable_thinking": true,
+      "reasoning_effort": "low",
+      "messages": [ { "role": "user", "content": "Think, then call." } ],
+      "tools": [ { "type": "function", "function": { "name": "call", "description": "Call it",
+        "parameters": { "type": "object", "properties": { "x": { "type": "string" } } } } } ]
+    }
+  },
+  {
+    "name": "history_tool_round_trip",
+    "body": {
+      "max_tokens": 128,
+      "enable_thinking": false,
+      "messages": [
+        { "role": "user", "content": "Read a.py" },
+        { "role": "assistant", "content": null, "tool_calls": [
+          { "id": "call_1", "type": "function",
+            "function": { "name": "read", "arguments": "{\"path\":\"a.py\",\"offset\":4}" } } ] },
+        { "role": "tool", "tool_call_id": "call_1", "name": "read", "content": "file body" },
+        { "role": "user", "content": "Thanks" }
+      ],
+      "tools": [ { "type": "function", "function": { "name": "read", "description": "Read a file",
+        "parameters": { "type": "object", "properties": { "path": { "type": "string" },
+          "offset": { "type": "integer" } }, "required": [ "path" ] } } } ]
+    }
+  },
+  {
+    "name": "history_cut_arguments",
+    "body": {
+      "max_tokens": 128,
+      "enable_thinking": false,
+      "messages": [
+        { "role": "user", "content": "Read" },
+        { "role": "assistant", "content": null, "tool_calls": [
+          { "id": "c1", "type": "function",
+            "function": { "name": "read", "arguments": "{\"path\":\"a" } } ] },
+        { "role": "tool", "tool_call_id": "c1", "content": "ok" },
+        { "role": "user", "content": "next" }
+      ],
+      "tools": [ { "type": "function", "function": { "name": "read", "description": "Read a file",
+        "parameters": { "type": "object", "properties": { "path": { "type": "string" } } } } } ]
+    }
+  },
+  {
+    "name": "history_reasoning_alias",
+    "body": {
+      "max_tokens": 128,
+      "enable_thinking": false,
+      "messages": [
+        { "role": "user", "content": "Hi" },
+        { "role": "assistant", "content": "Hello", "reasoning": "thinking about it" },
+        { "role": "user", "content": "Bye" }
+      ]
+    }
+  },
+  {
+    "name": "history_content_parts",
+    "body": {
+      "max_tokens": 128,
+      "enable_thinking": false,
+      "messages": [
+        { "role": "system", "content": "Be brief." },
+        { "role": "user", "content": [ { "type": "text", "text": "One " }, { "type": "text", "text": "half" } ] },
+        { "role": "assistant", "content": "Two" },
+        { "role": "user", "content": "Three" }
+      ]
+    }
+  }
+]

@@ -10,13 +10,6 @@ namespace Server.Tests;
 [Collection("engine-sequential")]
 public class SerialEngineBackendTests
 {
-    private static readonly string[] FakeVars =
-    [
-        "FAKE_ENGINE_MODE", "FAKE_CONTEXT", "FAKE_DELAY", "FAKE_REQUEST_LOG", "FAKE_PIXEL_LOG",
-        "FAKE_CHANGE_TOKEN", "FAKE_REJECT_TOKEN", "FAKE_REJECT_TEXT", "FAKE_LINE_LIMIT",
-        "FAKE_NO_LINE_BYTES", "FAKE_NO_CACHE_TAIL", "FAKE_ABLATE_REQUEST",
-    ];
-
     private static string RepoRoot()
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);
@@ -31,7 +24,7 @@ public class SerialEngineBackendTests
 
     private static void SetFakeEnv(Dictionary<string, string?> vars)
     {
-        foreach (var name in FakeVars) Environment.SetEnvironmentVariable(name, null);
+        FakeEngineEnv.Clear();
         foreach (var (name, value) in vars) Environment.SetEnvironmentVariable(name, value);
     }
 

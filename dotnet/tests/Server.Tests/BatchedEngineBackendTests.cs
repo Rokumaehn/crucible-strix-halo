@@ -24,9 +24,7 @@ public class BatchedEngineBackendTests
 
     private static void SetFakeEnv(Dictionary<string, string?> vars)
     {
-        foreach (var name in Environment.GetEnvironmentVariables().Keys.Cast<string>()
-                     .Where(name => name.StartsWith("FAKE_", StringComparison.Ordinal)).ToArray())
-            Environment.SetEnvironmentVariable(name, null);
+        FakeEngineEnv.Clear();
         foreach (var (name, value) in vars) Environment.SetEnvironmentVariable(name, value);
     }
 

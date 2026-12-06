@@ -4,6 +4,7 @@
     <ProjectReference Include="..\Server.Engine\Server.Engine.csproj" />
     <ProjectReference Include="..\Server.Tokens\Server.Tokens.csproj" />
     <ProjectReference Include="..\Server.Templates.Jinja\Server.Templates.Jinja.csproj" />
+    <ProjectReference Include="..\Server.Thinking\Server.Thinking.csproj" />
     <ProjectReference Include="..\Server.Model\Server.Model.csproj" />
   </ItemGroup>
 

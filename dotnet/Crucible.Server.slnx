@@ -4,6 +4,7 @@
     <Project Path="src/Server.Http/Server.Http.csproj" />
     <Project Path="src/Server.Model/Server.Model.csproj" />
     <Project Path="src/Server.Templates.Jinja/Server.Templates.Jinja.csproj" />
+    <Project Path="src/Server.Thinking/Server.Thinking.csproj" />
     <Project Path="src/Server.Tokens/Server.Tokens.csproj" />
   </Folder>
   <Folder Name="/tests/">
