@@ -6,14 +6,23 @@ using Server.Model;
 using Server.Tokens;
 
 var builder = WebApplication.CreateBuilder(args);
-builder.WebHost.UseUrls(Environment.GetEnvironmentVariable("CRUCIBLE_URL") ?? "http://0.0.0.0:8790");
+var url = Environment.GetEnvironmentVariable("CRUCIBLE_URL") ?? "http://0.0.0.0:8790";
+builder.WebHost.UseUrls(url);
 
-var (service, startupError) = BuildService();
+var (service, engine, startupError) = BuildService();
 if (service is not null) builder.Services.AddSingleton<ChatService>(service);
 var app = builder.Build();
 
 if (service is null)
+{
     app.Logger.LogWarning(startupError, "No engine loaded; endpoints return 503. Set CRUCIBLE_CKPT to enable generation.");
+}
+else
+{
+    app.Logger.LogInformation("Engine ready: model {Model}, context {Context}. Listening on {Url}.", service.Model, engine!.Context, url);
+    var backend = engine; // DI does not dispose instance-registered singletons: free the engine on Ctrl+C.
+    app.Lifetime.ApplicationStopping.Register(() => backend.Dispose());
+}
 
 app.MapGet("/health", () => Results.Text("ok"));
 
@@ -111,10 +120,10 @@ static string ErrorType(int status) => status switch
     _ => "invalid_request_error",
 };
 
-static (ChatService? Service, Exception? Error) BuildService()
+static (ChatService? Service, SerialEngineBackend? Engine, Exception? Error) BuildService()
 {
     var checkpoint = Environment.GetEnvironmentVariable("CRUCIBLE_CKPT");
-    if (string.IsNullOrEmpty(checkpoint)) return (null, null);
+    if (string.IsNullOrEmpty(checkpoint)) return (null, null, null);
     try
     {
         var executable = Environment.GetEnvironmentVariable("CRUCIBLE_EXE") ?? "crucible";
@@ -123,15 +132,24 @@ static (ChatService? Service, Exception? Error) BuildService()
         var tokenizerPath = Environment.GetEnvironmentVariable("CRUCIBLE_QWEN_TOKENIZER") ?? Path.Combine(checkpoint, "tokenizer.json");
         var templatePath = Environment.GetEnvironmentVariable("CRUCIBLE_QWEN_TEMPLATE") ?? Path.Combine(checkpoint, "chat_template.jinja");
 
+        var launch = new EngineLaunch(executable, [], StderrSink: WriteEngineLog);
         var tokenizer = new ModelTokenizer(tokenizerPath, templatePath);
-        var backend = new SerialEngineBackend(new EngineLaunch(executable, []), checkpoint, context);
+        var backend = new SerialEngineBackend(launch, checkpoint, context);
         var driver = new GenerationDriver(backend, tokenizer);
-        return (new ChatService(tokenizer, driver, model), null);
+        return (new ChatService(tokenizer, driver, model), backend, null);
     }
     catch (Exception error)
     {
-        return (null, error);
+        return (null, null, error);
     }
+}
+
+// The engine's stderr is its log; mirror the Python server by forwarding it to our stderr (RA-13:
+// engine text is log-only and never reaches a client response).
+static void WriteEngineLog(string line)
+{
+    Console.Error.WriteLine("[engine] " + line);
+    Console.Error.Flush();
 }
 
 public partial class Program;

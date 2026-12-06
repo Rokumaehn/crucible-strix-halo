@@ -16,11 +16,13 @@ public sealed class EngineProcess : IDisposable
         Channel.CreateBounded<JsonElement>(new BoundedChannelOptions(128) { FullMode = BoundedChannelFullMode.Wait });
     private readonly Task _reader;
     private readonly Task _stderr;
+    private readonly Action<string>? _stderrSink;
     private volatile string? _fatal;
 
     public EngineProcess(EngineLaunch launch, IReadOnlyList<string> serveArgs, TimeSpan? flushTimeout = null)
     {
         FlushTimeout = flushTimeout ?? TimeSpan.Zero;
+        _stderrSink = launch.StderrSink;
         var psi = new ProcessStartInfo(launch.FileName)
         {
             RedirectStandardInput = true,
@@ -103,9 +105,14 @@ public sealed class EngineProcess : IDisposable
         try
         {
             var reader = _process.StandardError;
-            while (await reader.ReadLineAsync().ConfigureAwait(false) is not null)
+            string? line;
+            while ((line = await reader.ReadLineAsync().ConfigureAwait(false)) is not null)
             {
                 // stderr is a log only; drained so the pipe never blocks the engine.
+                if (_stderrSink is { } sink)
+                {
+                    try { sink(line); } catch { /* a logging sink must never break the drain */ }
+                }
             }
         }
         catch (IOException)
