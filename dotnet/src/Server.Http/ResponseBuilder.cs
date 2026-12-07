@@ -37,18 +37,31 @@ public static class ResponseBuilder
         if (result.CachedTokens is { } cached)
             usage["prompt_tokens_details"] = new Dictionary<string, object?>(StringComparer.Ordinal) { ["cached_tokens"] = cached };
         // response.py finish(): reasoning details when thinking ran, else the plan's skip marker.
+        Dictionary<string, object?>? details = null;
         if (request.Kind == "chat" && request.EnableThinking)
         {
-            var details = new Dictionary<string, object?>(StringComparer.Ordinal) { ["reasoning_tokens"] = result.ReasoningTokens };
+            details = new Dictionary<string, object?>(StringComparer.Ordinal) { ["reasoning_tokens"] = result.ReasoningTokens };
             if (result.Closed is { } closed)
             {
                 details["reasoning_closed_at"] = closed.Tokens;
                 details["reasoning_closed_by"] = closed.By;
             }
-            usage["completion_tokens_details"] = details;
         }
         else if (request.ThinkingSkippedBy is { } skippedBy)
-            usage["completion_tokens_details"] = new Dictionary<string, object?>(StringComparer.Ordinal) { ["reasoning_skipped_by"] = skippedBy };
+            details = new Dictionary<string, object?>(StringComparer.Ordinal) { ["reasoning_skipped_by"] = skippedBy };
+        // The calls of the reasoning (calls_from_reasoning), then the end-of-turn tokens the guard kept
+        // as text (http.keep_end_of_turn); either creates the details when thinking did not run.
+        if (result.ToolCallFromReasoning is { } fromReasoning)
+        {
+            details ??= new Dictionary<string, object?>(StringComparer.Ordinal);
+            details["tool_call_from_reasoning"] = fromReasoning;
+        }
+        if (result.EndOfTurnKept > 0)
+        {
+            details ??= new Dictionary<string, object?>(StringComparer.Ordinal);
+            details["end_of_turn_kept"] = result.EndOfTurnKept;
+        }
+        if (details is not null) usage["completion_tokens_details"] = details;
         // response.py finish(): a reply whose output was not valid calls says so, with its fixed reason code.
         if (result.ToolFallback)
         {

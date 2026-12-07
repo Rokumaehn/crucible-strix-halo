@@ -9,6 +9,10 @@ namespace Server.Tokens;
 public sealed class QwenTokenizer : IDisposable
 {
     private readonly Tokenizers.DotNet.Tokenizer _lib;
+    private readonly string _path;
+    private Tokenizers.DotNet.Tokenizer? _plain;
+    private string? _plainPath;
+    private readonly Dictionary<int, int[]> _endOfTurnText = new();
 
     public TokenizerJson Json { get; }
 
@@ -23,9 +27,49 @@ public sealed class QwenTokenizer : IDisposable
 
     public QwenTokenizer(string tokenizerJsonPath)
     {
+        _path = tokenizerJsonPath;
         Json = TokenizerJson.Load(tokenizerJsonPath);
         _lib = new Tokenizers.DotNet.Tokenizer(tokenizerJsonPath);
         AssertSpecialIds();
+    }
+
+    // The string of an end-of-turn token ("<|im_end|>") as plain characters, for the end-of-turn guard
+    // (server/tokenization.py end_of_turn_text_ids): the same tokenizer with no added tokens, so the
+    // text encodes as the characters it shows - as the next turn encodes it when a client sends it back.
+    public int[] EndOfTurnTextIds(int tokenId)
+    {
+        if (_endOfTurnText.TryGetValue(tokenId, out var cached)) return cached;
+        var name = IdToToken(tokenId) ?? throw new InvalidOperationException($"tokenizer.json has no token {tokenId}");
+        var encoded = Plain.Encode(name);
+        var ids = new int[encoded.Length];
+        for (var i = 0; i < encoded.Length; i++) ids[i] = (int)encoded[i];
+        _endOfTurnText[tokenId] = ids;
+        return ids;
+    }
+
+    // The tokenizer without added tokens (tokenization.py ContentEncoder.text_tokenizer): the binding
+    // loads from a path only, so the spec with "added_tokens" removed goes to a temp file once.
+    private Tokenizers.DotNet.Tokenizer Plain
+    {
+        get
+        {
+            if (_plain is not null) return _plain;
+            _plainPath = Path.Combine(Path.GetTempPath(), $"crucible_plain_{Guid.NewGuid():N}.json");
+            using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(_path));
+            var node = System.Text.Json.Nodes.JsonNode.Parse(doc.RootElement.GetRawText())!.AsObject();
+            node.Remove("added_tokens");
+            File.WriteAllText(_plainPath, node.ToJsonString());
+            try
+            {
+                return _plain = new Tokenizers.DotNet.Tokenizer(_plainPath);
+            }
+            catch
+            {
+                File.Delete(_plainPath);
+                _plainPath = null;
+                throw;
+            }
+        }
     }
 
     private void AssertSpecialIds()
@@ -87,5 +131,10 @@ public sealed class QwenTokenizer : IDisposable
         return Encoding.UTF8.GetString(array);
     }
 
-    public void Dispose() => _lib.Dispose();
+    public void Dispose()
+    {
+        _lib.Dispose();
+        _plain?.Dispose();
+        try { if (_plainPath is { } path) File.Delete(path); } catch (IOException) { }
+    }
 }

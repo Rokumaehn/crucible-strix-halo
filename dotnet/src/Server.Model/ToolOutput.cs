@@ -35,6 +35,9 @@ public sealed class ToolOutput
     public IReadOnlyDictionary<string, object?> Definitions => _definitions;
     public ToolCallStream? Stream => _stream;
 
+    // whole_numbers on the arguments (--extend-tool-tails); the reasoning parser copies it (response.py).
+    public bool Whole => _whole;
+
     // The output did not parse as valid calls and is returned as content, with its fixed reason code.
     public bool Fallback { get; private set; }
     public string? Invalid { get; private set; }
@@ -240,7 +243,9 @@ public sealed class ToolOutput
         return (result, deltas);
     }
 
-    private List<Dictionary<string, object?>> CheckedCalls()
+    // The calls under the request's tool policy (tool_choice, parallel_tool_calls), with the free-text
+    // accounting. response.py calls_from_reasoning reads a reasoning text through this.
+    public List<Dictionary<string, object?>> CheckedCalls()
     {
         List<Dictionary<string, object?>> calls;
         try

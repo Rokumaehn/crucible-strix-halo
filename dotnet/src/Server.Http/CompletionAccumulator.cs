@@ -6,7 +6,7 @@ using Server.Tokens;
 namespace Server.Http;
 
 public sealed record CompletionResult(
-    string Content,
+    string? Content,
     IReadOnlyList<int> Ids,
     string FinishReason,
     string? StopReason,
@@ -32,7 +32,12 @@ public sealed record CompletionResult(
     bool ToolFallback = false,
     string? ToolInvalid = null,
     // Reason codes of calls that went out with a schema-only failure (ToolCalls.UncheckedCodes).
-    IReadOnlyList<string>? ToolUnchecked = null);
+    IReadOnlyList<string>? ToolUnchecked = null,
+    // usage completion_tokens_details.end_of_turn_kept: end-of-turn tokens the guard wrote as text.
+    int EndOfTurnKept = 0,
+    // usage completion_tokens_details.tool_call_from_reasoning: calls the reply makes from its reasoning
+    // (response.py calls_from_reasoning); null when the reply made none that way.
+    int? ToolCallFromReasoning = null);
 
 // Accumulates a completion through the full output pipeline (core of server/response.py
 // CompletionResponse): incremental decode -> ThinkSplitter -> client stop filter. The order is a hard
@@ -56,8 +61,34 @@ public sealed class CompletionAccumulator(ModelTokenizer tokenizer, Request requ
     private string _rawText = "";
     private int _reasoningTokens;
     private int _displayed;
+    // End-of-turn guard state (http.py keep_end_of_turn): how many end-of-turn tokens were written as
+    // text in each place, the output count after the last kept text, and the reasoning whose calls the
+    // reply makes (response.py calls_from_reasoning).
+    private int _keptReasoning;
+    private int _keptToolCall;
 
     public IReadOnlyList<int> Ids => _ids;
+
+    // The tool parser of this reply (null without tools): the guard asks it whether a call is open.
+    public ToolOutput? Tools => _tools;
+
+    // The reasoning text whose calls the reply makes; set by CallsFromReasoning, read by OnDone.
+    public string? ReasoningCalls { get; private set; }
+
+    // len(ids) after the last kept text (http.py end_of_turn_at).
+    public int? EndOfTurnAt { get; private set; }
+
+    public int EndOfTurnKeptTotal => _keptReasoning + _keptToolCall;
+
+    public int KeptFor(string where) => where == "reasoning" ? _keptReasoning : _keptToolCall;
+
+    // Record one kept end-of-turn token (http.py keep_end_of_turn, after the text went through token()).
+    public void NoteEndOfTurnKept(string where)
+    {
+        if (where == "reasoning") _keptReasoning++;
+        else _keptToolCall++;
+        EndOfTurnAt = _ids.Count;
+    }
 
     // True while the reasoning block is open (the driver captures this around OnToken for the think cap).
     public bool Thinking => _splitter.Thinking;
@@ -110,6 +141,44 @@ public sealed class CompletionAccumulator(ModelTokenizer tokenizer, Request requ
             : new GenDelta(reasoningOut, contentOut, reasoningToken, contentToken, tools);
     }
 
+    // response.py calls_from_reasoning (the end-of-turn guard): the model ends its turn inside its
+    // reasoning - if that reasoning parses as text and then complete calls under the request's tool
+    // policy, the reply makes those calls. The call text stays in reasoning_content, where the stream
+    // sent it. Returns True when OnDone makes the calls. The rule also reads the reasoning when the
+    // turn ends right after the end tag with an answer of whitespace only; an answer with text keeps
+    // them as reasoning text.
+    public bool CallsFromReasoning()
+    {
+        if (_tools is null) return false;
+        string text;
+        if (_splitter.Thinking)
+            text = _splitter.Reasoning + _splitter.Pending;
+        else if (_splitter.Enabled && string.IsNullOrWhiteSpace(_splitter.Answer))
+            text = _splitter.Reasoning;
+        else
+            return false;
+        try
+        {
+            var parser = ReasoningParser(text);
+            var calls = parser.CheckedCalls();
+            if (calls.Count > 0) ReasoningCalls = text;
+            return calls.Count > 0;
+        }
+        catch (ApiError error) when (error.Status == 502)
+        {
+            return false;
+        }
+    }
+
+    // The class of the answer parser, with no grammar armed: prose that names a call start tag there is
+    // prose (ToolOutput.ProseStart). response.py reasoning_parser.
+    private ToolOutput ReasoningParser(string text)
+    {
+        var parser = new ToolOutput(request, stream: false, whole: _tools!.Whole);
+        parser.Feed(text);
+        return parser;
+    }
+
     // Finish the reply from the terminal event. omitCached drops cached_tokens: a continuation restores the
     // snapshot the first job wrote, so its count says nothing about the client's prompt (http.py opened_count).
     public CompletionResult OnDone(JsonElement done, bool omitCached = false)
@@ -135,13 +204,29 @@ public sealed class CompletionAccumulator(ModelTokenizer tokenizer, Request requ
         // response.py finish(): with a tool parser the reply is whatever it parsed - calls plus the prose around
         // them, or all of it as text when the output was not valid calls (its fallback). The reason it returns
         // wins: "tool_calls" for a reply that made calls, "length" for a partial call a stream already started.
-        string content = _text;
+        string? content = _text;
         IReadOnlyList<object?>? calls = null;
         IReadOnlyList<Dictionary<string, object?>> deltas = [];
         var fallback = false;
         string? invalid = null;
         IReadOnlyList<string> uncheckedCodes = [];
-        if (_tools is not null)
+        int? toolCallFromReasoning = null;
+        if (ReasoningCalls is { } reasoningCalls && _tools is not null)
+        {
+            // The calls of the reasoning (calls_from_reasoning); its text is not the answer. The fresh
+            // parser replaces the answer one, so the fallback/unchecked state below is its own.
+            var parser = ReasoningParser(reasoningCalls);
+            var finished = parser.Finish(finishReason);
+            content = null;
+            calls = finished.Message.GetValueOrDefault("tool_calls") as List<object?>;
+            deltas = finished.Deltas;
+            finishReason = finished.Reason;
+            fallback = parser.Fallback;
+            invalid = parser.Invalid;
+            uncheckedCodes = parser.Unchecked;
+            toolCallFromReasoning = calls?.Count ?? 0;
+        }
+        else if (_tools is not null)
         {
             _tools.Feed(tail);
             var finished = _tools.Finish(finishReason);
@@ -154,9 +239,9 @@ public sealed class CompletionAccumulator(ModelTokenizer tokenizer, Request requ
             invalid = _tools.Invalid;
             uncheckedCodes = _tools.Unchecked;
         }
-        var contentTail = _displayed < content.Length ? content[_displayed..] : "";
+        var contentTail = content is not null && _displayed < content.Length ? content[_displayed..] : "";
         return new CompletionResult(content, _ids.ToArray(), finishReason, stopReason, promptCount, _ids.Count, cached,
             _splitter.Enabled ? _splitter.Reasoning.Trim() : null, _reasoningTokens, _closed, reasoning + held,
-            contentTail, calls, deltas, fallback, invalid, uncheckedCodes);
+            contentTail, calls, deltas, fallback, invalid, uncheckedCodes, EndOfTurnKeptTotal, toolCallFromReasoning);
     }
 }

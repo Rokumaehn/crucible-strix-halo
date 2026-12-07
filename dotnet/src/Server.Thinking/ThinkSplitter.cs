@@ -33,6 +33,10 @@ public sealed class ThinkSplitter
     public string Reasoning { get; private set; } = "";
     public string Answer { get; private set; } = "";
 
+    // Text held back at the end (a suffix that could start the end tag). response.py calls_from_reasoning
+    // reads reasoning + pending while the block is open.
+    public string Pending => _pending;
+
     // Return (reasoning delta, answer delta) for one piece of decoded text - the text of `token` if one is
     // given. With an end id, only that token ends the reasoning, as in the engine grammar and the forced
     // close: the same text as plain pieces (a quoted end tag) stays reasoning. With no id (a stub

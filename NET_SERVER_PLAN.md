@@ -173,12 +173,12 @@ Implement the Jinja2 subset the Qwen `chat_template.jinja` uses:
 ## 7. Phasing and milestones
 
 > **Current state (working tree, uncommitted):** solution builds clean (0 warnings) and the
-> suite is **275/275**. Landed since M4.2: the thinking split and think-cap continuation
-> (M4.4), and the whole tool stack - schema/work budget, request validation, call frame and
+> suite is **290/290**. Landed since M4.2: the thinking split and think-cap continuation
+> (M4.4), the whole tool stack - schema/work budget, request validation, call frame and
 > invoke scanners, call parse/stream/output, tool rendering into the chat template, tool-history
-> normalization, and the HTTP/SSE wiring (M4.3 partial, M4.4 nearly complete). Still open in
-> M4.4: the end-of-turn guard and the server-log metric lines. Structured output, logprobs,
-> vision, RA-8 content tokens, and cache/shared-prefix token math are not started.
+> normalization, and the HTTP/SSE wiring (M4.3 partial), and the end-of-turn guard plus the
+> first server-log metric lines (M4.4 complete). Structured output, logprobs, vision,
+> RA-8 content tokens, and cache/shared-prefix token math are not started.
 
 ### Phase 1 - usable Qwen OpenAI server (chat + stream + tools + structured)
 - **M4.0** Tokenizer (`Microsoft.ML.Tokenizers` <-> `tokenizer.json`) + Jinja engine.
@@ -224,7 +224,7 @@ Implement the Jinja2 subset the Qwen `chat_template.jinja` uses:
     function's `strict` flag, non-ASCII descriptions, schema value kinds, and four tool-history shapes.
     Not ported: cache/shared-prefix token math (`prefix_marks.py`) and RA-8 content-token injection.
 - **M4.4** Tools + thinking split + stop sequences.
-  - *Status:* **nearly complete** - everything but the end-of-turn guard.
+  - *Status:* **complete.**
     - *Thinking split* (`Server.Thinking`): `ThinkSplitter` separates reasoning from answer with the
       end-tag token charged to reasoning; `CompletionAccumulator` runs decode -> split -> client stop
       filter in that fixed order, and `ResponseBuilder` emits `reasoning_content` plus
@@ -244,10 +244,18 @@ Implement the Jinja2 subset the Qwen `chat_template.jinja` uses:
       `usage.tool_call_fallback`/`tool_call_invalid`). Tests: `JsonValueTests`, `WorkBudgetTests`,
       `ToolSchemaTests`, `ToolRequestTests`, `ToolFrameTests`, `ToolInvokeTests`, `ToolCallsTests`,
       `ToolCallStreamTests`, `ToolOutputTests`, `ToolHistoryTests` (35) and `ToolHttpTests` (5).
-    - *Remaining*: the end-of-turn guard (`response.calls_from_reasoning` / `tool_output.open_call`,
-      which keeps an end-of-turn token as text inside an open call and recovers calls the model wrote in
-      its reasoning), and the server-log metric lines (`metrics.fallback_line` / `tool_pass_line`) - the
-      C# side has no metrics module yet, so only the client-visible usage fields are wired.
+    - *End-of-turn guard* (`GenerationDriver.KeepEndOfTurnAsync`, http.py `keep_end_of_turn`): an
+      end-of-turn token inside the reasoning or an open tool call is written as its plain text
+      (`QwenTokenizer.EndOfTurnTextIds`) and the reply goes on in a continuation job, bounded by the
+      think cap while the block is still open; the limits (16 reasoning / 4 tool call) mirror
+      `END_OF_TURN_KEPT`, a kept text matching a client stop string ends the reply, and
+      `calls_from_reasoning` makes the calls of a reasoning that parses as complete calls at finish
+      (`usage.completion_tokens_details.tool_call_from_reasoning`). Toggle: env
+      `CRUCIBLE_END_OF_TURN_GUARD=on|off` (default on). Tests: `EndOfTurnGuardTests` (12).
+    - *Server-log lines* (`ServerLog`, metrics.py): `crucible_error` (tool fallback),
+      `crucible_tool_pass` (schema-only failures) and `crucible_end_of_turn_kept` - one JSON object
+      per line through a swappable sink; moves to `Server.Observability` in M4.11. Tests:
+      `MetricsLineTests` (3). Suite 290/290.
 - **M4.5** Structured output (`response_format`/`json_schema`/`structural_tag`) vs the
   already-ported xgrammar helper.
 - **M4.6** Hosting: CLI/config, API keys, host allow-list, watchdog, framework-dependent

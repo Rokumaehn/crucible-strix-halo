@@ -23,6 +23,9 @@ public sealed class ModelTokenizer : IDisposable
     // Only this token ends the reasoning (ThinkSplitter): a quoted end tag in plain pieces stays reasoning.
     public int ThinkEndId => _tokenizer.ThinkEndId;
 
+    // The end-of-turn token's string as plain-character ids (the end-of-turn guard writes it as text).
+    public int[] EndOfTurnTextIds(int tokenId) => _tokenizer.EndOfTurnTextIds(tokenId);
+
     public ModelTokenizer(string tokenizerJsonPath, string chatTemplatePath)
     {
         _tokenizer = new QwenTokenizer(tokenizerJsonPath);

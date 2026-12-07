@@ -14,7 +14,7 @@ server is being replaced by a native .NET server (see
 | M2 grammar helper (xgrammar) on Windows | Done + verified |
 | Release `-O3` build | Done (default) |
 | M3 run inference on a gfx1151 box (real model) | Done on target (gen serial+spec, serial + batched) |
-| M4 server on Windows | .NET port under way - chat/completions, SSE streaming, thinking split and tool calls landed (suite 275/275); see [`NET_SERVER_PLAN.md`](NET_SERVER_PLAN.md) sec.7 |
+| M4 server on Windows | .NET port under way - chat/completions, SSE streaming, thinking split, tool calls and the end-of-turn guard landed (suite 290/290); see [`NET_SERVER_PLAN.md`](NET_SERVER_PLAN.md) sec.7 |
 
 ## Environment
 
@@ -181,9 +181,10 @@ build time via `tools/vendor_patch.py` (the tree keeps the upstream file). The o
 - `socketpair` in the shim is a stub (`ENOSYS`); the engine does not use it.
 - The Python server is only partly replaced. `dotnet/` serves `/v1/chat/completions` and
   `/v1/completions` (non-stream and SSE) with the thinking split, think-cap continuation, stop
-  sequences and OpenAI tool calls, developed against `server/tests/fake_engine.py` on this build
-  box. Not started: structured output, logprobs, vision, the Anthropic `/v1/messages` and Responses
-  adapters, cache/shared-prefix token math, metrics/log lines, and hosting (CLI, API keys, host
+  sequences, OpenAI tool calls and the end-of-turn guard, developed against
+  `server/tests/fake_engine.py` on this build box. Not started: structured output, logprobs,
+  vision, the Anthropic `/v1/messages` and Responses adapters, cache/shared-prefix token math,
+  full metrics/log-line parity (the tool and guard lines landed), and hosting (CLI, API keys, host
   allow-list, Windows service). No real `crucible.exe` run yet - see [`E2E_GFX1151.md`](E2E_GFX1151.md).
   Detail in [`NET_SERVER_PLAN.md`](NET_SERVER_PLAN.md) sec.7.
 

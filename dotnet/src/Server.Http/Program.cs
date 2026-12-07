@@ -137,7 +137,11 @@ static (ChatService? Service, SerialEngineBackend? Engine, Exception? Error) Bui
         var launch = new EngineLaunch(executable, [], StderrSink: WriteEngineLog);
         var tokenizer = new ModelTokenizer(tokenizerPath, templatePath);
         var backend = new SerialEngineBackend(launch, checkpoint, context);
-        var driver = new GenerationDriver(backend, tokenizer);
+        // serve --end-of-turn-guard (default on): an end-of-turn token inside the reasoning or an open
+        // tool call is written as its text and the reply goes on in a continuation job.
+        var guard = (Environment.GetEnvironmentVariable("CRUCIBLE_END_OF_TURN_GUARD") ?? "on")
+            .Trim().ToLowerInvariant() != "off";
+        var driver = new GenerationDriver(backend, tokenizer, endOfTurnGuard: guard);
         return (new ChatService(tokenizer, driver, model), backend, null);
     }
     catch (Exception error)
