@@ -2,6 +2,7 @@
 from dataclasses import dataclass, field
 import json
 import os
+from pathlib import Path
 import queue
 import subprocess
 import sys
@@ -17,12 +18,18 @@ from .sd_notify import ENV_NAMES as SERVICE_ENV_NAMES
 from .pixel_files import PixelStore
 
 
+# Sentinel distinguishing an omitted think_end_id (use model family default) from an explicit None (no think-end token).
+UNSET_THINK_END = object()
+
+
 def engine_penalties(request):
     """The penalty fields of an engine job: only the values that are not neutral, so the
     payload of a neutral request keeps its old bytes. A continuation job adds the client's prompt length."""
     fields = {name: getattr(request, name, neutral) for name, neutral in PENALTY_FIELDS.items()}
     fields = {name: value for name, value in fields.items() if value != PENALTY_FIELDS[name]}
-    if fields and getattr(request, "penalty_prompt", None) is not None:
+    out = getattr(request, "output_sampling", None)
+    has_penalty = bool(fields) or (out is not None and out.penalized())
+    if has_penalty and getattr(request, "penalty_prompt", None) is not None:
         fields["penalty_prompt"] = request.penalty_prompt
     return fields
 
@@ -71,16 +78,15 @@ LOOKUP_DEPTH, LOOKUP_MIN = 7, 8
 # (tests/test_switch_lists.py checks this set).
 ENGINE_KEEP_SWITCHES = frozenset({
     "CRUCIBLE_ABLATE", "CRUCIBLE_ABLATE_MODE", "CRUCIBLE_COMPACT_STATE",
-    "CRUCIBLE_DECODE_RING", "CRUCIBLE_DRAFT_CHAIN", "CRUCIBLE_DRAFT_HEAD", "CRUCIBLE_EXACT", "CRUCIBLE_EXACT_RESUME", "CRUCIBLE_TWIN",
-    "CRUCIBLE_FUSE", "CRUCIBLE_GDN_VERIFY", "CRUCIBLE_HC_MIX_HI", "CRUCIBLE_HC_WMMA",
-    "CRUCIBLE_LAZY_SHADOW", "CRUCIBLE_LOOKAHEAD", "CRUCIBLE_LOOKAHEAD_MIB",
+    "CRUCIBLE_DECODE_RING", "CRUCIBLE_DRAFT_CHAIN", "CRUCIBLE_DRAFT_HEAD", "CRUCIBLE_EXACT", "CRUCIBLE_EXACT_RESUME", "CRUCIBLE_TWIN", "CRUCIBLE_UMA_OVERLAP",
+    "CRUCIBLE_FUSE", "CRUCIBLE_GDN_STATE_BF16", "CRUCIBLE_GDN_VERIFY", "CRUCIBLE_HC_MIX_HI", "CRUCIBLE_HC_WMMA",
+    "CRUCIBLE_LAZY_SHADOW", "CRUCIBLE_LOOKAHEAD", "CRUCIBLE_LOOKAHEAD_MIB", "CRUCIBLE_LOOP_ADAPTER",
     "CRUCIBLE_MOE_B128", "CRUCIBLE_MTP_SIDECAR", "CRUCIBLE_PACKED_ROWS",
     "CRUCIBLE_PERSISTENT_GDN",
-    "CRUCIBLE_PF_EXACT_SPLIT", "CRUCIBLE_PF_FX_LEAD", "CRUCIBLE_PF_GDN_EAGER",
+    "CRUCIBLE_PF_EXACT_SPLIT", "CRUCIBLE_PF_GDN_EAGER",
     "CRUCIBLE_PF_GDN_MICRO", "CRUCIBLE_PF_HC_FUSED", "CRUCIBLE_PF_LAUNCH_ROWS",
-    "CRUCIBLE_PF_MOE_RM",
     "CRUCIBLE_PF_PAD_H", "CRUCIBLE_PF_PRUNE", "CRUCIBLE_PF_QSA_ROWS",
-    "CRUCIBLE_PF_STAGE_SHARE", "CRUCIBLE_PF_TILES",
+    "CRUCIBLE_PF_TILES",
     "CRUCIBLE_PLE_BF16", "CRUCIBLE_PLE_FETCH", "CRUCIBLE_PLE_HOST", "CRUCIBLE_PLE_TRACE", "CRUCIBLE_PROFILE", "CRUCIBLE_ROPE_MODE",
     "CRUCIBLE_SERVE_PROFILE", "CRUCIBLE_SPEC_SPAN", "CRUCIBLE_SPEC_STATS", "CRUCIBLE_STATE_CACHE",
     "CRUCIBLE_STATIC_CACHE", "CRUCIBLE_TUNE_ROWS",
@@ -90,6 +96,25 @@ ENGINE_KEEP_SWITCHES = frozenset({
 # Read by the server itself, never by the engine (server/update_check.py). Not a switch, so no removal note, and the
 # engine environment drops it (the state-disk identity hashes every CRUCIBLE_* name the engine sees).
 SERVER_ONLY_VARIABLES = frozenset({"CRUCIBLE_NO_UPDATE_CHECK", CLIENT_REQUEST_ID_HEADER_ENV})
+
+
+def _with_private_runtime(environ, repo_root=None):
+    """Prepend the install's private ROCm runtime (.crucible/rocm-runtime/lib) to LD_LIBRARY_PATH when present."""
+    root = Path(repo_root) if repo_root is not None else Path(__file__).resolve().parents[1]
+    lib = root / ".crucible" / "rocm-runtime" / "lib"
+    try:
+        has_hip = lib.is_dir() and any(p.name.startswith("libamdhip64.so") for p in lib.iterdir())
+    except OSError:
+        has_hip = False
+    if not has_hip:
+        return dict(environ)
+    env = dict(environ)
+    lib_str = os.fspath(lib)
+    existing = env.get("LD_LIBRARY_PATH", "")
+    parts = [p for p in existing.split(":") if p]
+    if lib_str not in parts:
+        env["LD_LIBRARY_PATH"] = f"{lib_str}:{existing}" if existing else lib_str
+    return env
 
 
 def engine_environment(environ, checkpoint=None):
@@ -179,6 +204,7 @@ class EngineBackend:
             arguments += ["--prefill", str(prefill)]
         arguments += list(engine_options)
         environment, removed = engine_environment(os.environ, checkpoint)
+        environment = _with_private_runtime(environment)
         if removed:
             # The names only: a value can be a path that names a user.
             print("crucible: serve ignores " + ", ".join(removed) + " (not on the serve allow-list of engine switches)",
@@ -238,6 +264,8 @@ class EngineBackend:
         self.ablate_request = ready.get(ablation.READY_FIELD) == 1
         # Structured output: only an engine that names the field takes the constraint keys.
         self.constraint_ready = ready.get("constraint") == 1
+        # Phase-dependent output sampling (issue #17): only sent when the engine advertises support.
+        self.output_sampling_ready = ready.get("output_sampling") == 1
         if "model" in ready:
             self.model = self._ready_model(ready["model"], getattr(self, "stop_ids", STOP_IDS))
 
@@ -298,7 +326,8 @@ class EngineBackend:
         return follow
 
     def submit(self, ids, request, cache_prefix_tokens=0, shared_prefix_tokens=0, log_turn=True, image_offsets=(),
-               after=None, think_cap=None, client_request_id=None, constraint_from=None, prefix_marks=None):
+               after=None, think_cap=None, client_request_id=None, constraint_from=None, prefix_marks=None,
+               think_end_id=UNSET_THINK_END):
         """prefix_marks: the prefix_* fields of the turn line (server/prefix_marks.py); never sent to the engine.
         log_turn=False leaves the crucible_turn line to the caller (one line for a request that uses two jobs).
         constraint_from: where the output starts in ids, for a continuation of a constrained request.
@@ -340,6 +369,23 @@ class EngineBackend:
             from .vision import engine_images
             pixels = self.pixels.write(request.images)
             policy = policy | dict(images=engine_images(request.images, image_offsets, pixels.paths))
+        out_sampling = getattr(request, "output_sampling", None)
+        if out_sampling is not None:
+            # Sent only when output_sampling is set, so single-phase payloads stay byte-identical.
+            if not getattr(self, "output_sampling_ready", False):
+                raise ApiError("This engine does not support output_sampling.", "output_sampling",
+                               code="output_sampling_unsupported")
+            in_thinking = getattr(request, "in_thinking", None)
+            if in_thinking is None:
+                in_thinking = (after is None and getattr(request, "kind", None) == "chat" and
+                               getattr(request, "enable_thinking", False) is True)
+            resolved_think_end = self.markers[0] if think_end_id is UNSET_THINK_END else think_end_id
+            if in_thinking and resolved_think_end is None:
+                raise ApiError("This model has no think-end token for output_sampling.", "output_sampling")
+            policy = policy | dict(output_sampling=out_sampling.engine_dict(),
+                                   in_thinking=1 if in_thinking else 0)
+            if resolved_think_end is not None:
+                policy = policy | dict(think_end_id=resolved_think_end)
         scoring = dict(top_logprobs=request.top_logprobs) if getattr(request, "top_logprobs", 0) else {}
         penalties = engine_penalties(request)
         constraint = structured.engine_constraint(request) if getattr(request, "constraint", None) else None
@@ -366,7 +412,8 @@ class EngineBackend:
             job.turn["engine_id"] = self.engine_id
             # crucible_turn numbers (metrics.load_fields): the asked max_tokens and whether the request samples.
             if type(request.max_tokens) is int: job.turn["max_tokens"] = request.max_tokens
-            job.turn["sampled"] = int(bool(request.temperature) and request.temperature > 0)
+            job.turn["sampled"] = int((bool(request.temperature) and request.temperature > 0) or
+                                      (out_sampling is not None and out_sampling.temperature > 0))
             if metrics.client_request_id(client_request_id): job.turn["client_request_id"] = client_request_id
             # crucible_decode lines: only a request that speculates writes them (metrics.decode_line).
             job.turn["speculative"] = bool(request.spec) and request.max_tokens > 1

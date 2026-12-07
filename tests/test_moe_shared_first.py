@@ -49,8 +49,19 @@ int main() {
         # by packs: MoeFusedKernelWide (KS 7/8) and TileDwords; isa_same against train 23
         # shows every MoeFusedKernel unchanged. Repinned on purpose by packs
         # (KS 6 in MoeFusedKernelWide for 2.18 and 2.68).
-        expected="3ea916587068bbe6f02c6d26497625c8f3f76149fc7408a3dfd7f99931d72685"
-        self.assertEqual(hashlib.sha256((ROOT/"engine/layers/moe_rows.h").read_bytes()).hexdigest(),expected)
+        # Repinned on purpose for v0.41.0 modular TU guards (#ifdef MODULAR_BUILD declarations only; default
+        # non-modular Make build preprocesses and compiles identical MoE kernel ISA).
+        # Repinned on purpose by Qwen4 geometry generalization (constexpr kMidBlocks = kMoeInter / 128 and
+        # kCombBlocks = kHidden / 128; Flash-Next compiles identical constants 5 and 20 with identical MoE ISA).
+        # Repinned on purpose by Wht128Dpp in MoeRowsInSlots/MoeFused/MoeRowsCombine (bit-exact wave-uniform
+        # DPP Hadamard replacing LDS ds_bpermute; verified 128/128 exact tokens and -0.045 ms/fwd on Qwen4 EXL3).
+        expected="1b29ee4469464f416020228092c115cd28819b953663e0dcde8061ceb962c9d0"
+        # A LIVE contract, not the bytes of one commit: this pin must change only with an ISA review. It stays a working-tree
+        # check on purpose.
+        self.assertEqual(hashlib.sha256((ROOT/"engine/layers/moe_rows.h").read_bytes()).hexdigest(),expected,
+            "engine/layers/moe_rows.h changed. This pin guards the MoE device code. To accept the change: compare the ISA "
+            "against trunk (tools/isa_diff.py), record the result, add a 'Repinned on purpose by ...' "
+            "line above, then set expected to the new sha256.")
 
 
 if __name__=="__main__":unittest.main()

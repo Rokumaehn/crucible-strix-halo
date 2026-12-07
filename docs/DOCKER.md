@@ -19,19 +19,21 @@ Other kernels and ROCm versions are not tested.
 ## Build
 
 ```sh
-docker build -t crucible:v0.40.0 .
+docker build -t crucible:v0.42.12 .
 ```
 
-The build needs no GPU. It clones the tag in `CRUCIBLE_VERSION` and runs `make engine` for gfx1151.
+The build needs no GPU. It clones the tag in `CRUCIBLE_VERSION` and builds two engines for gfx1151: the Flash-Next
+engine with `make engine`, and the [Qwen4](QWEN4.md) engine with the CMake/Ninja modular build, matching the release
+binary. The server selects the engine from the `config.json` of the mounted model.
 These build arguments change the defaults:
 
 | Argument | Default | Content |
 |---|---|---|
-| `CRUCIBLE_VERSION` | `v0.40.0` | The release tag to build |
+| `CRUCIBLE_VERSION` | `v0.42.12` | The release tag to build |
 | `BUILD_JOBS` | `1` | Parallel HIP compiles. Each compile needs some GB of RAM. |
 | `ROCM_IMAGE` | `docker.io/rocm/dev-ubuntu-24.04:7.2.4` | The base image of the build and the run |
 
-Example: `docker build --build-arg BUILD_JOBS=2 -t crucible:v0.40.0 .`
+Example: `docker build --build-arg BUILD_JOBS=2 -t crucible:v0.42.12 .`
 
 ## Model
 
@@ -53,16 +55,18 @@ docker run --rm --name crucible \
   -e CRUCIBLE_EXACT_RESUME=1 -e CRUCIBLE_TWIN=1 \
   -v "$CKPT":/models/pack:ro \
   -p 127.0.0.1:8790:8790 \
-  crucible:v0.40.0 \
+  crucible:v0.42.12 \
   /models/pack --host 0.0.0.0 --port 8790 --streams 4 --ctx 262144 --prefill 4096 \
   --conversation-cache-mib 9700 --host-reserve-mib 11264 --vision
 ```
 
 - The image runs `python -m server`, not `./crucible start`. The `-e` words and the options after the image name are the ones
-  that `./crucible start` sets. The service also sets `--clamp-max-tokens`, `--default-thinking on` and a state folder; add them if you want them.
+  that `./crucible start` sets. The service also sets `--default-thinking on` and a state folder; add them if you want them.
+  `--clamp-max-tokens` is on by default (`--no-clamp-max-tokens` turns it off).
 - The line is the layout of the speed table: the 4.05 pack, 4 sessions of 262,144 tokens, images on. For less memory, lower `--streams` or `--ctx` and keep the other words.
-- Without `--conversation-cache-mib`, the server keeps no conversation state and prefills the whole conversation again on every
-  follow-up turn. It prints a notice at start in that case.
+- Without `--ctx` and `--conversation-cache-mib`, the server uses the values of this line: a context of 262,144 tokens and a
+  9,700 MiB conversation cache with `--host-reserve-mib 11264`. With `--conversation-cache-mib 0`, the server keeps no
+  conversation state and prefills the whole conversation again on every follow-up turn. It prints a notice at start in that case.
 - `CRUCIBLE_DRAFT_HEAD` and `CRUCIBLE_DRAFT_CHAIN` change the drafts only. The verify pass checks every draft, so the tokens do not change.
 - `CRUCIBLE_TWIN=1` (it needs `CRUCIBLE_EXACT_RESUME=1`): when several sessions send the same new prompt, one session prefills it
   and the others copy its state. Each session gets the tokens of the prompt alone.
@@ -127,7 +131,7 @@ docker run --rm \
   -v ~/.config/crucible/api-key:/run/crucible-api-key:ro \
   --user "$(id -u):$(id -g)" \
   -p 8790:8790 \
-  crucible:v0.40.0 \
+  crucible:v0.42.12 \
   /models/pack --host 0.0.0.0 --port 8790 --ctx 32768 --api-key-file /run/crucible-api-key
 ```
 
@@ -144,6 +148,28 @@ Test a request:
 curl -sS http://127.0.0.1:8790/v1/chat/completions -H 'Content-Type: application/json' \
   -d '{"model":"crucible","messages":[{"role":"user","content":"Say hello."}],"temperature":0,"max_tokens":32}'
 ```
+
+## Qwen4
+
+The same image serves `Qwen/Qwen4-35B-A3B-FP8` and the Qwen4 EXL3 checkpoint (see [Qwen4](QWEN4.md)). Mount the
+checkpoint directory in place of the pack. The server finds Qwen4 in its `config.json`, runs
+`build/engine/crucible-qwen4` and serves the model ID `qwen4-35b-a3b`. The image sets `CRUCIBLE_PLE_HOST=1`, so the
+n-gram table stays on the host.
+
+```sh
+docker run --rm --name crucible \
+  --device /dev/kfd --device /dev/dri \
+  --group-add "$(getent group video | cut -d: -f3)" \
+  --group-add "$(getent group render | cut -d: -f3)" \
+  --security-opt seccomp=unconfined \
+  -v "$QWEN4_CKPT":/models/qwen4:ro \
+  -p 127.0.0.1:8790:8790 \
+  crucible:v0.42.12 \
+  /models/qwen4 --host 0.0.0.0 --port 8790 --ctx 262144
+```
+
+- Without `--ctx`, the server uses 32,768 tokens. The model's native limit is 1,048,576.
+- The Flash-Next options above (`--vision`, the draft words) are for Flash-Next packs.
 
 ## Stop
 

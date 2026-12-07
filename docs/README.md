@@ -5,6 +5,8 @@ These documents are part of the public source tree.
 | Document | Content |
 |---|---|
 | [QUICKSTART.md](QUICKSTART.md) | From a new machine to a running server, step by step, with a check after each step |
+| [QWEN4.md](QWEN4.md) | Qwen4-35B-A3B build, EXL3 and FP8 checkpoints, and measured speeds on Radeon 8060S |
+| [WHY_CRUCIBLE.md](WHY_CRUCIBLE.md) | Five design choices: EXL3, KL gates, private ROCm runtime, unified memory, and runtime addons |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | The modules, the data flow, the exactness rules, serving, caches and speculative decoding |
 | [how-it-got-fast.md](how-it-got-fast.md) | Six ideas behind the speed, in plain words |
 | [RESULTS.md](RESULTS.md) | Release data, method, hardware limits and the dated history of earlier tables |
@@ -32,7 +34,7 @@ Each module also has a charter `README.md` in its directory.
 
 ## Features
 
-- Exact speculative decoding with the model's draft head, and a keyed sampling law: a seeded request gives the same tokens at any speculation depth ([how](how-it-got-fast.md#3-guess-ahead-and-check)).
+- Exact speculative decoding on Flash-Next with the model's draft head, and a keyed sampling law: a seeded request gives the same tokens at any speculation depth ([how](how-it-got-fast.md#3-guess-ahead-and-check); Qwen4 limits: [QWEN4.md](QWEN4.md#batch-exactness)).
 - Local OpenAI-compatible server: chat, streaming, tools, up to 8 sessions on one engine ([server guide](../server/README.md)).
 - Conversation cache with an optional disk tier (`--state-dir`) ([session replay](SESSION_REPLAY.md)).
 - Image input, opt-in with `--vision`. No video.

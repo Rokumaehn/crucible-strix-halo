@@ -3,6 +3,539 @@
 Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
 The same text is in the notes of each release on GitHub.
 
+## v0.42.12 (2026-12-06)
+
+Release v0.42.12 fixes a slot lease mismatch in `server/batch_backend.py` when `--short-streams` is enabled.
+Engine device code is unchanged against v0.42.11 (`SAME ISA`).
+
+### Short-streams slot lease fix
+
+- Fixed kept-slot admission in `server/batch_backend.py` (`_slot_for` and `_admit_successor`) to match the
+  smallest-fitting-free-slot rule of `BatchSession::FreeSlot` across both free slots and closed kept slots.
+- Previously, a kept slot was already closed in the engine. When a continuation or regular turn opened on a larger
+  slot class while a smaller closed kept slot fit the request, the engine leased the smaller slot and caused a
+  fatal `ProtocolError` lease mismatch.
+- `_slot_for` now waits when a smaller kept slot fits the request, and `_admit_successor` admits smaller kept
+  classes first and swaps kept slot classes when `FreeSlot` selects another kept class, keeping the tracked slot
+  multiset equal to `expected_contexts`.
+- Added unit and randomized oracle tests in `server/tests/test_batch_backend.py` (`ShortStreamsKeptLeaseTest`).
+- GPU ISA against v0.42.11: both `crucible` (`850 -> 850`, `0` changed) and `crucible-qwen4` (`1022 -> 1022`, `0`
+  changed) are `SAME ISA` with zero `RPATH`/`RUNPATH` and zero private build paths.
+
+## v0.42.11 (2026-12-06)
+
+Release v0.42.11 raises the shared non-strict tool schema node and work budgets so large MCP and agent tool sets
+(92 to 128 tools under the 128 KiB byte cap) are accepted cleanly, keeps the `v0.42.10` `4,096`-node cap on schemas
+compiled into xgrammar (`response_format` `json_schema` and `strict: true` tools), makes schema-limit HTTP 400 errors
+name the exceeded limit, and fixes the fake-engine shebang in `tests/test_qwen4_batch_gate.py`. Engine device code is
+unchanged against v0.42.10 (`SAME ISA`).
+
+### Server schema limits and CI test fix
+
+- Raised `MAX_SCHEMA_NODES` from `4,096` to `16,384` and `MAX_SCHEMA_WORK` from `16,384` to `65,536` in
+  `server/schema_limits.py` (preserving the 4:1 work-to-node ratio; `server/README.md` updated) so `MAX_SCHEMA_BYTES`
+  (`128 KiB`) is the binding cap for normal non-strict multi-tool requests (`92` to `128` tools).
+- Added `MAX_GRAMMAR_SCHEMA_NODES = 4,096` (shared per request) and `MAX_GRAMMAR_SCHEMA_WORK = 16,384` (per grammar
+  schema) in `server/schema_limits.py` and enforced them in `server/structured.py` and `server/hy4_structured.py`
+  across every schema sent to the xgrammar compiler (`response_format` `json_schema` and active `strict: true` tools;
+  `/v1/responses` tools with omitted `strict` fall back to `strict: false` in `server/responses_strict.py` once the
+  `4,096`-node grammar budget fills), keeping worst-case grammar compilation unchanged from `v0.42.10`.
+  `MAX_SCHEMA_BYTES` (`128 KiB`), `MAX_SCHEMA_DEPTH` (`64`), `MAX_SCHEMA_REFERENCES` (`512`),
+  `MAX_REFERENCE_CHAIN` (`32`), all 15 limits in `server/grammar_limits.py`, and the isolated grammar helper process
+  are unchanged.
+- Added `SchemaLimitError` in `server/schema_limits.py` and surfaced it in `server/tool_requests.py`,
+  `server/structured.py`, and `server/tool_schema.py` so HTTP 400 responses name the exceeded limit constant and value
+  without echoing client schema text.
+- Measured CPU timings on x86-64 Linux (`server/tests/test_structured_guard.py`, `build/tests/constraint_text_check`
+  with xgrammar 0.2.9):
+  - Non-strict tool inspection (`MAX_SCHEMA_NODES = 16,384`, no grammar compile):
+    - 92 MCP tools (`42.0 KiB`, `4,324` nodes): `15.9 ms` Python validation.
+    - 128 MCP tools x 10 properties (`90.5 KiB`, `9,088` nodes): `13.0 ms` Python validation.
+    - Adversarial node-dense schemas filling `16,384` nodes inside `128 KiB` (`3,274` tiny keys or max nesting depth
+      plus `3,200` keys): `44.7` to `52.8 ms` Python inspection (`<= 53 ms`).
+  - Grammar-compiled path (`MAX_GRAMMAR_SCHEMA_NODES = 4,096`, unchanged from `v0.42.10`):
+    - Adversarial `4,094`-node (`817` required keys) and max-depth `4,071`-node (`790` required keys) schemas: `13.2`
+      to `15.2 ms` Python validation, cleanly refused by the isolated grammar helper (`constraint_limit`) in `1.73` to
+      `1.80 s`.
+- Fixed `tests/test_qwen4_batch_gate.py` to write `#!{sys.executable}` instead of `#!/usr/bin/env python3` for fake
+  engine and server test helpers so subprocesses run with the test venv interpreter (fixing the v0.42.10 CI failure).
+- GPU ISA against v0.42.10: both `crucible` (`850 -> 850`, `0` changed) and `crucible-qwen4` (`1022 -> 1022`, `0`
+  changed) are `SAME ISA` with zero `RPATH`/`RUNPATH` and zero private build paths.
+
+## v0.42.10 (2026-12-05)
+
+Release v0.42.10 adds EXL3 trellis-quantized `embed_tokens` decoding for Turboderp Qwen4-35B-A3B checkpoints (`3.17 bpw`
+and `2.17 bpw`), fixes BF16 `mtp.fc_hidden` sidecar dispatch in `MtpSpans`, speeds up Qwen4 concurrent decode and
+FP8+BF16 bulk prefill without changing output bits against v0.42.9, strips host build paths from release binaries with
+`-ffile-prefix-map`, and adds the fail-closed Qwen4 batch exactness gate (`tools/qwen4_batch_gate.py`).
+
+### Turboderp Qwen4 EXL3 checkpoints and draft-path fixes
+
+- Added load-time decode for EXL3 trellis-quantized `embed_tokens` (`engine/exl3/embed_trellis.h`,
+  `engine/model/flashnext/model.h`, `engine/model/flashnext/weight_validation.h`, `tests/embed_trellis_test.cpp`) when
+  `embed_tokens.weight` is absent and `embed_tokens.trellis` is present, with 64-bit `EmbedTrellisK` overflow guards
+  and a real-checkpoint 2-row golden fixture test.
+- Added K3, K4, and K7 EXL3 draft-head support (`engine/runtime/draft_quant.h`) and prompt lookup drafting with
+  `--dflash` in both greedy and sampled generation (`engine/runtime/dflash_lookup_greedy.h`,
+  `engine/runtime/sampling_generation.h`, `engine/cli/gen_cli.h`, `tests/dflash_lookup_prop_test.cpp`,
+  `tests/sampling_generation_test.cpp`).
+- Fixed `MtpSpans` (`engine/runtime/batch_spec_forward.h`) to dispatch the BF16 `mtp.fc_hidden` sidecar on EXL3
+  checkpoints.
+
+### Qwen4 concurrent decode and FP8+BF16 prefill speedups
+
+- Added wide EXL3 ring row kernels (`engine/exl3/ring_rows.h`, `engine/exl3/decode_gemv_ring_tu.hip`), kept square
+  BF16 linears on float-x 4-row Split-4 chunks for `R = 1..16` and DFlash2 fixed-`R = 8` `q_proj` and `o_proj` on
+  `Bf16SquareSplit4R8Kernel`, and added `64x128` WMMA BF16 prefill (`Bf16PrefillGemm128Kernel`) plus 256-thread FP8 MoE
+  prefill kernels (`Fp8MoePrefillPlanKernel`, `Fp8MoePrefillGateUpKernel`, `Fp8MoePrefillDownKernel`) in
+  `engine/layers/qwen4_kernels.h` and `engine/runtime/prefill_engine.inc`.
+- Measured on the v0.42.10 Qwen4 GPU gate suite (balanced profile, ratio only, 5 interleaved ABAB pairs,
+  `v0.42.10 / v0.42.9`):
+  - FP8+BF16 prefill speedup (final prompt logit vector bit-exact, `max_abs = 0.000e+00`, `KL = 0.000e+00` vs
+    v0.42.9 at `L = 512 / 2048 / 8192`): median `1.242x` (`1.236` to `1.279`), `1.449x` (`1.443` to `1.453`), and
+    `1.455x` (`1.448` to `1.458`).
+  - Concurrent decode (`--spec 7`, `B = 1 / 2 / 4`): FP8+BF16 `0.998x / 1.034x / 1.179x`; EXL3 `5.05 bpw`
+    `1.034x / 1.025x / 1.063x`; EXL3 `4.08 bpw` `1.002x / 1.011x / 1.005x`.
+- Exactness and quality verified on the GPU:
+  - `tests/qwen4_batch_rows_test.hip` (`R = 1..16`, including square `O = I = 2048`): 16 of 16 checks pass (`0` fail).
+  - Full-vocab BF16 gold KL (`18` sequences, `5,132` rows): EXL3 `4.08 bpw` (`KL 0.07071`, `91.08%` top-1), EXL3
+    `5.05 bpw` (`KL 0.04307`, `93.36%` top-1), and `FP8+BF16` (`KL 0.04459`, `93.47%` top-1) are unchanged against
+    v0.42.9 (`dKL = +0.000000`, `dTop1 = +0.000 pp`). Turboderp EXL3 `3.17 bpw` measured `KL 0.11429` (`88.37%` top-1)
+    and `2.17 bpw` measured `KL 0.27485` (`83.67%` top-1).
+  - `packed16` vs `--spec 0` (`11,103` positions): `11,103/11,103` bit-exact (`mean_kl = 0.000e+00`,
+    `max_abs = 0.000e+00`) on `FP8+BF16` (and FP8 span 13), Turboderp `3.17 bpw`, and Turboderp `2.17 bpw`.
+  - Batched server token gate (`32` prompts): `32/32` equal across `c1/c4/c8` (`--spec 0` and default) on `4.08`,
+    `5.05`, and `FP8`, and `32/32` across `c1/c4` on Turboderp `3.17` and `2.17`.
+  - Short-prompt and leftover-tail gate (`5, 6, 8, 12, 16` tokens, 2 prompts each, plus `4101` and `4108` tokens; 12
+    prompts total, default prefill and `--prefill 0`): `12/12` IDs and `12/12` step logits equal vs v0.42.9 on `FP8`,
+    `4.08`, and `5.05`, and vs the Turboderp baseline on `3.17` and `2.17`.
+  - DFlash2 traces: bitwise identical at every step on `4.08` (`118` steps vs v0.42.9), and on `3.17` and `2.17` (vs
+    the pre-release Turboderp baseline), with `--dflash --lookup 7` greedy identity verified on all 3 packs.
+
+### Build hygiene and Qwen4 batch gate
+
+- Added `-ffile-prefix-map` to `CMakeLists.txt` and `Makefile` to strip host build paths from compiled binaries, and
+  added `CRUCIBLE_EMBED_RPATH` (`ON` by default, `OFF` for release links) to omit embedded `RUNPATH` entries
+  (`tests/test_release_prefix_map.py`).
+- Added fail-closed Qwen4 batch exactness gate runner `tools/qwen4_batch_gate.py` (`Q4BATCH PASS`,
+  `tests/test_qwen4_batch_gate.py`).
+- GPU ISA against v0.42.9: Flash-Next `crucible` is `SAME ISA` (`850 -> 850`, `0` changed); `crucible-qwen4` compiles
+  with `0` new scratch and `0` increased scratch.
+
+## v0.42.9 (2026-12-05)
+
+Release v0.42.9 fixes Qwen4-35B-A3B batch decode exactness on native FP8 and batched speculative verification at more
+than 8 packed rows on all Qwen4 packs. On EXL3 packs, single-request output is unchanged at the default verify span
+(8 of 8 test prompts in every mode, and 10 of 10 short prompts of 5 to 16 tokens); with `CRUCIBLE_SPEC_SPAN=13`,
+EXL3 `4.08 bpw` matched span 8 on 1 of 32 requests (not bit-exact in v0.42.8 either; the remaining cause is under
+investigation; at span 13, 4 sessions still equal 1 session). On FP8, single-request `--spec 0` output with the default prefill is unchanged on the test
+prompts (8 of 8 bit-identical step logits and IDs against v0.42.8; 32 of 32 server requests). On FP8, every pass of
+2 to 16 rows now gives the one-row result, so output changes against v0.42.8 where such passes occur: default
+speculation (5 of 8 test prompts kept the same IDs; it now equals the `--spec 0` output), `--prefill 0` and
+`gen --chunk` (3 of 8 kept the same IDs, 0 of 8 step logits), short prompts of 5 to 16 tokens under default prefill
+(3 of 10 kept the same IDs; a long prompt with 5 to 8 tokens past a multiple of 4096 gets new logits, while a
+remainder of 12 tokens was unchanged), and session tail restore.
+
+### Qwen4-35B-A3B batch and speculative row invariance
+
+- Made `Fp8MoeDecodeDownKernel` (`engine/layers/qwen4_kernels.h`) use the same `WaveSumScaled` contraction order on both
+  the one-row and shared-expert paths (`Fp8Dot16Lut` + `WaveSumScaled`), keeping `Fp8MoeDecodeDownKernel<1>` identical
+  to v0.42.7 and v0.42.8 so one-row decode keeps its v0.42.8 bits.
+- Updated `Bf16OprojSplit2Chunked8Kernel` (`R = 5..8` GDN and QSA output projections in `engine/layers/qwen4_kernels.h`)
+  to keep one accumulator per K quarter and merge `(q0 + q1) + (q2 + q3)`, matching `Bf16OprojSplit4Kernel` (`R = 1..4`).
+- Added `LaunchHcQ8Rows` (`engine/layers/qwen4_kernels.h`, `engine/engine.hip`) to run 8-row int8 VALU hyper-connection
+  reads for all `R <= kPackedRows` (`16`), fixing packed speculative verification passes over 8 rows on FP8 and EXL3 packs.
+- Added the GPU kernel row-invariance test `tests/qwen4_batch_rows_test.hip` (`R = 1..16`): 14 of 14 checks pass on the
+  GPU with the v0.42.9 release binary (the v0.42.8 kernels fail 6).
+- Measured on the v0.42.9 `crucible-qwen4` release binary:
+  - Batched server (greedy, 32 prompts): 32 of 32 requests matched at 4 and 8 sessions against 1 session (`--spec 0` and
+    default speculation), and default speculation matched `--spec 0` at 1 session (32 of 32), on FP8, EXL3 `4.08 bpw`,
+    and EXL3 `5.05 bpw`.
+  - Batch CLI (`gen --batch-list`, `B = 1..8`): 39 of 39 streams exact across all 41 layer dumps against
+    `gen --chunk 8 --prefill 0` on FP8, EXL3 `5.05 bpw`, and EXL3 `4.08 bpw`.
+  - Additional measured checks: abliterated mode (`5.05 bpw` with the Heretic sidecar, `B = 1..8`: 39 of 39 streams
+    exact); sampled requests with a fixed seed and default speculation (FP8 and `4.08 bpw`, 32 prompts, `temperature 0.8`,
+    `top_p 0.95`: 4 sessions matched 1 session, 32 of 32); long-context batching (`5.05 bpw`, 4 streams with 16K
+    prompts against single runs: all 4 token-ID sequences equal).
+  - Known limit (`CRUCIBLE_SPEC_SPAN=13`): FP8 span 13 matched span 8 on 32 of 32 requests; EXL3 `4.08 bpw` span 13
+    matched span 8 on 1 of 32 (4 sessions still matched 1 session; not bit-exact in v0.42.8 either, and the remaining
+    cause is under investigation).
+  - Speed (balanced profile, median ratio of 4 interleaved pairs, `v0.42.9 / v0.42.8`): batch decode `B = 1 / 4 / 8`:
+    `1.000 / 1.000 / 0.996`; server at 1 session: FP8 `0.995`, `4.08` `0.998`; server at 4 sessions with default
+    speculation: FP8 `0.972`, `4.08` `1.017`. The FP8 ratios compare different generated text at 1 and 4 sessions,
+    because FP8 default-speculation output changed in this release (0 of 8 speed prompts equal). The `4.08 bpw`
+    4-session ratio also compares different text, because v0.42.8 output at 4 sessions differed from single runs
+    (7 of 8 prompts).
+- GPU ISA against v0.42.8: Flash-Next `crucible` is `SAME ISA`; `crucible-qwen4` changes only
+  `Fp8MoeDecodeDownKernel<2,4,8>` and `Bf16OprojSplit2Chunked8Kernel<false,true>` (0 new scratch).
+- Updated `README.md`, `docs/QWEN4.md`, `docs/ARCHITECTURE.md`, and `server/README.md` with the v0.42.9 release-binary
+  measurements and known limits.
+
+## v0.42.8 (2026-12-05)
+
+Release v0.42.8 adds opt-in abliterated mode for Qwen4-35B-A3B (`FP8`, `EXL3 4.08 bpw`, and `EXL3 5.05 bpw`) with
+the `tools/qwen4_heretic_sidecar.py` converter, enables EXL3 K7 and K8 vision towers (fixing `--vision` on
+`ProCreations/Qwen4-35B-A3B-EXL3-5.05bpw`), and updates the ABAB default golden file for the pooled AB/BA
+standard error.
+
+### Qwen4-35B-A3B opt-in abliterated mode
+
+- Added extended runtime ablation (`crucible.ablate.2`, 27 output edits across layers 20 to 30: routed MoE, shared
+  MoE, and attention output projections) in both the modular release build (`engine/layers/ablation_ext_tu.hip`) and
+  the single-TU build (`engine/layers/ablation_ext_device.h`, `engine/layers/ablation.h`, `engine/engine.hip`,
+  `engine/runtime/prefill_engine.inc`). Off by default. With ablation off, the GPU instructions are unchanged: the 5 new
+  kernels run only when ablation is on, the 5 renamed default `Fp8MoeSharedDownCombineKernel` instances keep identical
+  instructions (their argument block grew by 8 bytes), and the Flash-Next `crucible` binary is `SAME ISA`.
+- Added `tools/qwen4_heretic_sidecar.py` (`fetch-base` and `convert` for `fp8`, `408`, and `505` packs with SHA-256
+  pins) and unit/C++ tests (`tests/qwen4_ablation_test.cpp`, `tests/qwen4_ablation_modular_test.cpp`,
+  `tests/test_ablation_modular_parity.py`, `tests/test_qwen4_heretic_sidecar.py`).
+- Documented Qwen4 abliterated setup, refusal counts, BF16 gold KL check, and release-build verification in
+  `docs/ABLITERATED.md`.
+
+### Vision, documentation, and test fixes
+
+- Relaxed `ValidateVision` (`engine/model/flashnext/weight_validation.h`) from EXL3 `K3..6` to `K3..8` so checkpoints
+  with EXL3 K7/K8 vision towers (such as `ProCreations/Qwen4-35B-A3B-EXL3-5.05bpw`) route to the existing
+  `PrefillGemmOutWideKernel` without changing `K3..6` paths (`tests/vision_tower_test.cpp`).
+- Scoped speculative and batch bit-exactness claims in `README.md`, `docs/ARCHITECTURE.md`, `docs/QWEN4.md`, and
+  related docs to Flash-Next today, documented the Qwen4 single-stream EXL3 measurement (32 of 32 requests at the
+  default verify span) alongside the FP8, batched speculation, and `CRUCIBLE_SPEC_SPAN > 8` limits (fix in progress),
+  and noted that batch comparisons must match the prefill mode.
+- Updated the internal ABAB benchmark golden snapshot for the pooled AB/BA standard error (`df = n - 2`).
+
+## v0.42.7 (2026-12-04)
+
+Release v0.42.7 publishes the Qwen4-35B-A3B quality table measured against the BF16 gold reference (`Qwen/Qwen4-35B-A3B`)
+in `docs/QWEN4.md` and adds a cross-reference in `docs/QUALITY.md`.
+
+### Qwen4-35B-A3B quality against BF16
+
+- Added `Quality against BF16` in `docs/QWEN4.md`: teacher-forced full-vocabulary `KL(BF16 || X)` and top-1 agreement
+  across 18 sequences (5,132 scored rows across short, 4K, and 32K tiers) with 95% cluster-bootstrap confidence
+  intervals, the BF16 attention kernel-order noise floor (`0.0256` short, `0.0382` 4K, `0.0390` 32K), and MoE routing
+  flip analysis.
+- Replaced the two earlier FP8-reference quality entries in `docs/QWEN4.md` (which used FP8 rather than BF16 as the
+  reference: one prompt and 64 greedy tokens at `KL = 0.087` for `4.08 bpw`, and generated GSM8K text at
+  `mean KL 0.00573` plus HumanEval at `median KL 0.00017` for `5.05 bpw`) with pointers to the BF16 table:
+  - `EXL3 4.08 bpw`: mean KL `0.0707 [0.0592, 0.0823]`, top-1 `91.08% [89.90, 92.31]` vs BF16 (`0.0613 [0.0519, 0.0714]`,
+    `92.15%` top-1 vs Crucible FP8).
+  - `EXL3 5.05 bpw`: mean KL `0.0431 [0.0359, 0.0509]`, top-1 `93.36% [92.46, 94.29]` vs BF16.
+  - `Crucible FP8`: mean KL `0.0446 [0.0363, 0.0535]`, top-1 `93.47% [92.56, 94.41]` vs BF16.
+- Added a short Qwen4 cross-reference paragraph in `docs/QUALITY.md` noting that the Flash-Next table uses a 21-bucket
+  lower bound on 896 positions, so the two tables are not comparable number for number.
+
+## v0.42.6 (2026-12-04)
+
+Release v0.42.6 publishes the reproducible 4K-to-1M long-context benchmark charts and tables for Qwen4-35B-A3B
+(EXL3 `5.05 bpw` and official `FP8`) and Qwen3.8-Flash-Next (EXL3 `4.05 bpw` to 512K YaRN), adds the deterministic
+prompt generator `tools/bench_prompts.py`, and clarifies the `--min-thinking-tokens` Qwen4 sampling behavior in
+`server/README.md`.
+
+### Reproducible 4K-to-1M benchmarks and docs
+
+- Added `tools/bench_prompts.py` and `tests/test_bench_prompts.py` to generate deterministic, license-clean `prose`,
+  `code`, and mid-context `copy` benchmark prompts from 4K to 1M tokens.
+- Published log2 multi-series charts and full tables in `README.md`, `docs/QWEN4.md`, and `docs/BENCHMARKS.md`
+  (Radeon 8060S, 128 GB, ROCm 7.2.4, performance power profile, greedy `temperature 0`, `--spec 7 --lookup 7`),
+  separating whole-prompt average prefill (median of 3 workloads, 1 run each) from incremental depth-segment prefill
+  `(N1 - N0) / (T1 - T0)` derived from the runs at 2 tiers, and labeling decode speeds at each context depth with the
+  drafter named. The EXL3 `4.08 bpw` long-context sweep with the BF16 `mtp.fc_hidden` sidecar follows in a later
+  release.
+- Documented in `server/README.md` that a Qwen4 request whose thinking is skipped by `--min-thinking-tokens` takes
+  the non-thinking model-card sampling defaults for unset fields.
+
+## v0.42.5 (2026-12-04)
+
+Release v0.42.5 enables Qwen4-35B-A3B model-card sampling and thinking mode (effort `high`) by default on Qwen4
+checkpoints, adds `--presence-penalty`, adds multi-code-object comparison to `tools/isa_diff.py`, and strengthens
+the DFlash2 CPU regression tests.
+
+### Qwen4 sampling defaults and tooling
+
+- Enabled Qwen4-35B-A3B model-card sampling defaults and thinking mode (template effort `high`) on Qwen4 checkpoints
+  when request fields are omitted: thinking uses `temperature=1.0`, `top_p=0.95`, `top_k=20`, `min_p=0.0`,
+  `presence_penalty=0.0`; non-thinking uses `temperature=0.7`, `top_p=0.80`, `top_k=20`, `min_p=0.0`,
+  `presence_penalty=1.5`. Request fields override serve flags, serve flags override model-card defaults, scoring
+  requests stay greedy with no penalty, and Qwen3.8-Flash-Next keeps greedy decoding and thinking off by default.
+  A thinking request with `max_tokens` below `1280` runs without thinking (`--min-thinking-tokens`) and applies the
+  non-thinking sampling defaults to unset fields. For pure greedy output on Qwen4, send `temperature: 0` and
+  `presence_penalty: 0` in non-thinking mode (or start the server with `--temperature 0 --presence-penalty 0`);
+  sending `temperature: 0` alone keeps `presence_penalty: 1.5` in non-thinking mode, which is deterministic but not
+  pure greedy.
+- Added `--presence-penalty` to `python3 -m server` (`-2` through `2`, default `0`; `server/tests/test_qwen4_vendor_sampling.py`).
+- Added mutation-killing CPU tests for the DFlash2 negative-candidate skip and empty-draft commit guard
+  (`tests/qwen4_dflash2_test.cpp`).
+- Updated `tools/isa_diff.py` (`same` and default modes) to compare every `gfx1151` code object of modular
+  multi-object engine binaries (`tools/tests/test_isa_diff.py`).
+- Updated `docs/QWEN4.md` with the Qwen4 sampling defaults and greedy vs sampled speed note.
+
+## v0.42.4 (2026-12-04)
+
+Release v0.42.4 updates the changelog ordering tests (`tests/test_changelog_v0380.py` through
+`tests/test_changelog_v0400.py`) to accept `v0.42+` release headings and removes an obsolete comment from
+`tests/test_state_folder_check.py`.
+
+## v0.42.3 (2026-12-04)
+
+Release v0.42.3 aligns raw `python3 -m server` startup defaults with `./crucible start` (`--ctx 262144`,
+`--conversation-cache-mib 9700 --host-reserve-mib 11264` on the batched server, `--clamp-max-tokens` on by default,
+and `--default-max-tokens max`), fixes the DFlash2 walk kernel to stop on an all-NaN drafter row instead of proposing
+token `-1`, includes `build/engine/crucible-qwen4.d` in `Makefile`, regenerates `tools/devsplit_facts.tsv` on ROCm
+7.2.4, and updates `docs/QWEN4.md`.
+
+### Raw server defaults, DFlash2 guard, and build hygiene
+
+- Raised the default `--ctx` for `python3 -m server` from `32768` to `262144` (native RoPE without YaRN for both
+  Qwen4-35B-A3B and Qwen3.8-Flash-Next). The batched server keeps automatic memory-fit fallback on smaller-memory
+  hosts; `--serial` and `--dflash` have no memory fit and do not lower `--ctx` automatically (pass `--ctx` explicitly
+  when needed).
+- Enabled the batched conversation cache by default (`--conversation-cache-mib 9700 --host-reserve-mib 11264`;
+  `--serial` and `--dflash` keep `0`), enabled `--clamp-max-tokens` by default (`--no-clamp-max-tokens` turns it off),
+  and changed `--default-max-tokens` default from `128` to `max` (requests without `max_tokens` receive all remaining
+  context room; an explicit number still caps it), preventing HTTP 400 context rejections on clients that send large
+  `max_tokens`.
+- Fixed `DFlashSelectorWalkKernel` and its CPU reference (`engine/runtime/qwen4_dflash2.h`, `engine/cli/gen_cli.h`)
+  to stop on an all-NaN drafter row and cut proposals at the first negative ID instead of proposing `-1` and triggering
+  `std::exit(2)` in `serve`.
+- Added `build/engine/crucible-qwen4.d` to `Makefile` `-include` so header-only edits always rebuild
+  `build/engine/crucible-qwen4` (`tests/test_engine_depfiles.py`).
+- Regenerated `tools/devsplit_facts.tsv` on ROCm 7.2.4 (332 facts across 307 functions) so `make engine` passes
+  `SPLIT_CHECK=1`.
+- Backfilled changelog entries for v0.41.7 through v0.42.2 and updated `docs/QWEN4.md` for the new defaults.
+
+## v0.42.2 (2026-12-04)
+
+Release v0.42.2 fixes the CI `ccache` directory path (`CCACHE_DIR: ${{ runner.temp }}/ccache`) so C++ CPU test shards
+achieve 100% cache hits across GitHub Actions runs (`4m47s` warm full suite, `16.6` runner-minutes), sorts C++ shards
+longest-first, and replaces FIFO waiting with `wait -n` in `.ci/run_cpp_shard.sh`.
+
+## v0.42.1 (2026-12-04)
+
+Release v0.42.1 registers the two new `--dflash` serve refusal messages in `server/engine_messages.py`, restoring a
+green `server/tests/test_serve_regressions.py` suite on GitHub Actions.
+
+## v0.42.0 (2026-12-04)
+
+Release v0.42.0 adds full EXL3 8-bit (`K8`) and `MoeWidths{6,8}` support for `ProCreations/Qwen4-35B-A3B-EXL3-5.05bpw`
+and adds optional DFlash2 parallel block-diffusion speculative decoding (`RadixArk/Qwen4-35B-A3B-Dflash2`) in serial
+`gen` and `serve` modes with 128/128 bit-exact greedy and sampled parity.
+
+## v0.41.9 (2026-12-04)
+
+Release v0.41.9 speeds up GitHub Actions CPU CI from `24m09s` p50 (`31m51s` p95) to under 7 minutes cold (and `4m47s`
+warm in v0.42.2) via time-packed C++ and pytest shards, `Makefile` object-file splitting for `ccache`, cached Python
+virtual environments, job timeouts, workflow concurrency cancellation, and PR affected-test selection with fail-closed
+full-run triggers.
+
+## v0.41.8 (2026-12-04)
+
+Release v0.41.8 auto-prepends `.crucible/rocm-runtime/lib` in `server/backend.py` when a private ROCm runtime is
+installed, adds `tools/fetch_qwen4_mtp_bf16.py` to fetch only the 8.4 MB BF16 `mtp.fc_hidden.weight` tensor over HTTP
+Range requests, and updates `docs/QWEN4.md`.
+
+## v0.41.7 (2026-12-04)
+
+Release v0.41.7 adds automatic SHA-256 verified installation and update of prebuilt `crucible-qwen4` binaries in
+`install.sh`, `tools/crucible_cli/update.py`, and `tools/release_engine.py --qwen4-binary`, and wires `--dflash DIR`
+passthrough into `server/__main__.py`.
+
+## v0.41.6 (2026-12-04)
+
+Release v0.41.6 fixes the `devsplit` argument-facts drift that broke `make engine` and Docker builds,
+fixes the single-TU `make qwen4-engine` GPU page fault on Qwen4 EXL3 prefill, and builds `crucible-qwen4` in the
+Docker image.
+
+### Fixes and Docker support
+
+- Fixed the single-TU `make qwen4-engine` GPU page fault on the first Qwen4 EXL3 prefill: `PrefillMoeFxPlanKernel`
+  (`PrefillBlockScan512`), `PrefillMoePlanKernel`, and `MoeRowsUniqueKernel` now launch with `512` threads instead of
+  `kExperts` (`256` on Qwen4) in non-modular builds (`engine/runtime/prefill_engine.inc`, `engine/engine.hip`),
+  matching the modular launchers, with a regression test in `tests/test_qwen4_single_tu_launches.py`.
+- Tightened mixed BF16 `mtp.fc_hidden` and `mtp.fc_embedding` override detection in `engine/model/flashnext/model.h`
+  and `engine/model/flashnext/weight_validation.h` to require `dtype == "BF16"`.
+- Regenerated `tools/devsplit_facts.tsv` on ROCm 7.2.4 (`_ZN8crucible7prefill16QsaUnionTileMaskEi`,
+  `PrefillDownItems`, `PrefillGateUpItems`) and verified `make engine` passes `devsplit --check` cleanly (thanks to
+  Thilo-Alexander Ginkel for reporting an earlier change).
+- Updated `Dockerfile` and `docs/DOCKER.md` to build both the Flash-Next engine (`make engine`) and the modular Qwen4
+  engine (CMake/Ninja `crucible_qwen4`), with `tests/test_docker_qwen4.py` (thanks to Thilo-Alexander Ginkel).
+
+## v0.41.5 (2026-12-04)
+
+Release v0.41.5 raises Qwen4-35B-A3B EXL3 4.08bpw MTP throughput to 120.40 tok/s on coding and 139.72 to 149.02 tok/s
+on 4K prompts (with zero-LDS DPP Hadamard MoE kernels, default adaptive EXL3 q2 draft head, wave-pruned MoE routing,
+and mixed BF16 `mtp.fc_hidden` support) and fixes the `bench/static_layout` offline CPU test from v0.41.4.
+
+### Qwen4-35B-A3B EXL3 MTP & MoE optimizations
+
+- Added mixed BF16 `mtp.fc_hidden` and `mtp.fc_embedding` support in Qwen4 EXL3 checkpoints, plus automatic loading of
+  an optional `mtp_fc_hidden_bf16.safetensors` sidecar patch (keeping near-identity `mtp.fc_hidden` exact instead of
+  40.3% RMSE at EXL3 K5).
+- Replaced LDS Hadamard transforms with zero-LDS `Wht128Dpp` in EXL3 MoE input, mid, and combine kernels
+  (`engine/layers/moe_rows.h`).
+- Enabled the adaptive EXL3 `q2` draft head (`AppendBlocks`) by default on Qwen4 and added a bit-exact 2-stage
+  wave-pruned `MoeRouteKernel` (14 VGPRs, 0 scratch).
+- Measured live on Radeon 8060S (128 GB, ROCm 7.2.4, `CRUCIBLE_PLE_HOST=1`, 128/128 bit-exact greedy parity vs serial,
+  zero register spills):
+  - `heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq` + 8.4 MB BF16 `mtp.fc_hidden`: `120.40 tok/s` on 128-token C++20 coding
+    (75.0% accept, 1.31 drafts/fwd, up from `74.52 tok/s`), `139.72 tok/s` on 4K MTP (`--mtp-prefix 256`, 87.8% accept),
+    and `149.02 tok/s` with `--mtp-prefix 0` (95.7% accept, `3,421 tok/s` 4K prefill).
+  - `Qwen/Qwen4-35B-A3B-FP8` coding MTP: `68.78 tok/s` (74.0% accept, zero regression).
+
+### Build and CI fixes
+
+- Scoped `StaticLayout::F32` `F32` dtype acceptance to GDN parameters (`A_log`, `dt_bias`, `norm.weight`) and required
+  `BF16` dtype for `mtp.fc_hidden` / `mtp.fc_embedding` weight overrides in `engine/exl3/static_layout.h`, fixing
+  `bench/static_layout` in offline CPU CI.
+- Parameterized `tests/ple_row_codec_test.cpp` by `crucible::kPleRowDim` (passes for both Flash-Next and Qwen4) and
+  repinned `engine/layers/moe_rows.h` SHA-256 in `tests/test_moe_shared_first.py`.
+
+## v0.41.4 (2026-12-04)
+
+Release v0.41.4 pushes Qwen4-35B-A3B-FP8 decode throughput close to the Radeon 8060S memory roofline (38.3 tok/s
+serial, 60.88 tok/s coding MTP, 87.19 tok/s 4K MTP) and adds live-verified Qwen4 EXL3 4.08bpw support (68.91 tok/s
+serial, 3,424 tok/s 4K prefill).
+
+### Qwen4-35B-A3B-FP8 roofline optimizations
+
+- Added a GPU-quantized low-bit BF16 draft head (`engine/runtime/qwen4_draft_quant.h`, `q2` default on Qwen4 BF16,
+  exact BF16 rescoring of top-8 blocks, adaptive append) and fused 4-stream MTP `fc_hidden` into one weight pass.
+- Optimized Qwen4 FP8 MoE decode, BF16 dense decode, HC INT8 VALU, and GDN verify kernels (`GdnVerifyMinRows` enabled
+  by default for Qwen4, `HcW2Launch` tile grouping tuned for Qwen4's 17 HC column tiles).
+- All Qwen4 kernels compile with zero scratch and zero register spills (`SCRATCH=0`, `VSPILL=0`, `SSPILL=0`).
+- Measured live on Radeon 8060S (128 GB, ROCm 7.2.4, `CRUCIBLE_PLE_HOST=1`) with bit-exact greedy parity:
+  - Serial decode (`--spec 0`): `37.0` to `38.3 tok/s` (+59% over Day-0 v0.41.1).
+  - Coding/thinking MTP (`--spec 7`): `60.88 tok/s` (+72% over Day-0 v0.41.1).
+  - High-accept 4K MTP (`--spec 7`): `87.19 tok/s` (+89% over Day-0 v0.41.1, 91.7% accept; `99.34 tok/s` with
+    `--mtp-prefix 0`).
+
+### Qwen4-35B-A3B EXL3 4.08bpw support
+
+- Added 4-bit EXL3 PLE row decoding (`K4` in `ple_row_codec.h`, `load_plan.h`, `weight_validation.h`, and
+  `engine.hip`), optional `head_bias` handling, F32 `A_log`/`dt_bias` support in `StaticLayout::F32`, and Qwen4
+  `MoeSgModeShape(12)` `depth=4` so `kHidden/64` (32) and `kMoeInter/64` (8) divide `depth` cleanly.
+- Verified live on `heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq` (Radeon 8060S, 128 GB): `68.91 tok/s` serial decode,
+  `3,424 tok/s` 4K prefill, 64/64 greedy tokens identical to FP8 (`KL = 0.087`).
+
+## v0.41.3 (2026-12-04)
+
+Release v0.41.3 fixes all seven offline CPU CI checks reported on v0.41.2 so the public test suite passes cleanly
+without changing Flash-Next or Qwen4 GPU behavior.
+
+### Build and CI fixes
+
+- Removed duplicated `suh_o` and `suh_out` scale lookups across `#ifdef QWEN4_MODEL_TARGET` branches in
+  `engine/layers/kernels/prefill_qsa_union.h`, `engine/layers/ops.h`, `engine/layers/persistent_ops.h`, and
+  `engine/layers/qsa_long.h` to satisfy `tests/test_format_seam.py`.
+- Folded Qwen4 plan setup and bulk MTP prefill into the existing loops in `engine/engine.hip` and
+  `engine/runtime/prefill_engine.inc` to satisfy `tests/test_layer_loops.py`.
+- Repinned `tests/test_moe_shared_first.py` for the `constexpr` geometry constants in `engine/layers/moe_rows.h`
+  (identical Flash-Next constants and MoE ISA).
+- Updated historical changelog ordering tests (`test_changelog_v0380.py` through `test_changelog_v0400.py`) to accept
+  third-digit `v0.41.x` patch releases above `v0.41.0`.
+
+## v0.41.2 (2026-12-04)
+
+Release v0.41.2 delivers major Qwen4-35B-A3B-FP8 decode throughput optimizations (+30% serial, +39% to +42% MTP on
+Radeon 8060S) and fixes two offline CPU CI checks from v0.41.1.
+
+### Qwen4-35B-A3B-FP8 throughput optimizations
+
+- Added a zero-copy native BF16 subset draft head (`Bf16DraftGemvKernel`) wired into Crucible's dynamic 64K draft
+  vocabulary (`66,560` tokens), cutting `mtp:draft_head` 4.4x (`10.76 ms` to `2.46 ms/fwd`).
+- Upgraded `Bf16GemvKernel` with LDS-staged `x` and a branch-free 4-deep `LoadNT` software prefetch ring (`SCRATCH=0`),
+  fused GDN (`qkv + z`), QSA (`q + k + v + idx`), and shared-expert (`gate + up + SwiGLU`) projections into single
+  launches (`gdn_proj` 230 GB/s, `qsa_proj` 235 GB/s, 94% to 96% of the 245 GB/s DRAM ceiling), and added
+  `Bf16OprojSplit2Kernel` (2 waves per row, deterministic union-LDS merge) for `gdn_oproj` and `qsa_oproj`.
+- Optimized `Fp8MoeDecodeGateUpKernel` and `Fp8MoeDecodeDownKernel` with a 1 KB LDS E4M3FN lookup table, LDS-staged
+  activations, 2-deep weight prefetch, and 2 output rows per wave in Down.
+- All Qwen4 kernels compile with `SCRATCH=0`, `VSPILL=0`, and `SSPILL=0` on ROCm 7.2.4.
+- Measured live on Radeon 8060S (128 GB, `CRUCIBLE_PLE_HOST=1`) vs v0.41.1:
+  - Serial decode (`--spec 0`): `24.03` to `31.22 tok/s` (+29.9%, `31.85 ms/fwd`).
+  - Coding/thinking MTP (`--spec 7`): `35.31` to `49.06 tok/s` (+38.9%, `44.92 ms/fwd`).
+  - High-accept 4K MTP (`--spec 7`): `46.06` to `65.47 tok/s` (+42.1%, `1,364 tok/s` 4K prefill).
+
+### Build and CI fixes
+
+- Added missing `#include "../model/flashnext/geometry.h"` in `engine/runtime/batch_admission.h` for `kNativeCtx` in
+  standalone CPU builds (`tests/batch_admission_test.cpp`).
+- Registered `engine/layers/qwen4_math.h` and `engine/layers/qwen4_kernels.h` in `tools/layout_map.tsv`.
+
+## v0.41.1 (2026-12-04)
+
+Release v0.41.1 adds Day-0 support for Qwen/Qwen4-35B-A3B-FP8 on AMD Strix Halo (gfx1151), built on top of all
+v0.41.0 engine, server, and installer changes.
+
+### Qwen4-35B-A3B-FP8 engine
+
+- Added the `crucible-qwen4` engine target (`make qwen4-engine` or `cmake -DQWEN4_MODEL_TARGET=ON`), compiled for
+  Qwen4-35B-A3B geometry (40 layers, hidden 2048, 256 routed experts top-8, 32 GDN heads, 16 QSA heads, 1M native
+  context, layer-2 PLE, and MTP).
+- Implemented native gfx1151 kernels for BF16 dense decode GEMV, BF16 WMMA prefill GEMM, FP8 E4M3FN 128x128
+  block-scaled routed MoE (decode and BF16-WMMA prefill), and FP8/BF16 PLE n-gram gather (GPU-resident and host-mapped
+  `CRUCIBLE_PLE_HOST=1`). All 33 Qwen4 kernels compile with zero scratch and zero register spills on ROCm 7.2.4.
+- Verified live on Radeon 8060S (128 GB): 39.17 GB GPU payload plus 20.48 GB host-mapped FP8 PLE loads in 2.0 s warm
+  (6.3 s cold), with bit-exact parity between serial decode (`--spec 0`) and MTP speculation (`--spec 7`), and 31/32
+  bit-exact token parity between 4K WMMA prefill and decode GEMV.
+- Day-0 unoptimized rates on Radeon 8060S: 24.6 to 27.6 tok/s serial decode, 35.3 to 46.1 tok/s MTP (`--spec 7`), and
+  1,368 tok/s 4K bulk prefill. Kernel throughput optimizations follow in v0.41.2.
+
+### Qwen4 tokenizer, chat encoding, and server
+
+- Added `server/qwen4_format.py` implementing Qwen4 control-token-aware chat encoding, reasoning effort controls
+  (`off`, `low`, `medium`, `high`, `xhigh`), and Qwen4 XML tool-call parsing (including streaming).
+- `python3 -m server` auto-detects Qwen4 checkpoints from `config.json`, selects `build/engine/crucible-qwen4`, sets the
+  default model ID to `qwen4-35b-a3b`, and enables 1M native context.
+
+## v0.41.0 (2026-12-04)
+
+Release v0.41.0 folds the state folder refusal for YaRN contexts, streamlines Linux onboarding across
+major distributions, adds engine speedups for long conversations and sparse attention, fixes constrained sampling,
+and refreshes all README benchmark numbers.
+
+### Setup and install
+
+- Setup and `./crucible doctor` refuse `--state-dir` with a context above 262,144 tokens a session (YaRN), and tell
+  you why. install.sh gives the same refusal before it downloads anything. Before, setup ignored the
+  folder with no message. Thanks to @ilikenwf for the report.
+- When a YaRN context turns off a saved or default state folder, setup, `./crucible status`, `./crucible doctor` and
+  the stop messages give the reason. Setup now saves `--no-state-dir` as your choice, also with a YaRN context: the
+  cache stays in memory until you give `--state-dir DIR`.
+- install.sh wraps its body in one `{ ... }` group so a cut download runs nothing at any length. It also reads
+  `--state-disk-gib 08` as 8, warns on 20-digit `--state-disk-gib`, and stops with the allowed range for 20-digit
+  `--streams` and `--state-write-gib-day` without a raw `integer expected` line. After `--no-state-dir`, setup offers
+  `none` as its default.
+- `./crucible setup` and `./crucible doctor` detect Arch, Ubuntu, Debian, Fedora, and Bazzite hosts, steer users to
+  the pinned private ROCm runtime by default, and print distro-specific fixes up front for `render`/`video` groups,
+  `vm.max_map_count`, memory settings (`kho=off`, `rpm-ostree kargs`), Python 3.12 (`uv`), and missing binaries.
+- Added `docs/WHY_CRUCIBLE.md`, a plain-English guide to what Crucible is built for and when another engine fits
+  better, linked from the README.
+
+### Engine and build
+
+- A follow-up turn of a long conversation resumes from a saved point nearer to its end. In one test at 130K tokens,
+  the first token of a follow-up came after 1.6 s in place of 3.3 s, and of a second, different follow-up to the
+  same prompt after 1.6 s in place of 70 s. This applies with the default settings of `./crucible start`. The output
+  bytes do not change.
+- When 4 sessions send prompts with the same long start, a session copies the saved start of another session in
+  place of a new prefill. In one test (4 prompts with the same 32K start and different 2K ends), the last first token
+  came after 21.8 s in place of 71.0 s. This applies with the default settings of `./crucible start`. The output
+  bytes do not change.
+- Sparse attention above 262,144 tokens now uses a tiled GPU path, and batched decode residual projection uses a
+  single-read GPU path. The output bytes do not change.
+- Constrained sampling now applies logit masks before `top_p` and `min_p` truncation and handles `NaN` and `+Inf`
+  logits safely without corrupting the draw.
+- Added opt-in BF16 recurrent state storage (`CRUCIBLE_GDN_STATE_BF16=1`), runtime addon hooks for looped passes
+  (`T=2..8`) and per-request ablation, and a 36-unit CMake/Ninja build alongside the default Make build.
+
+### README
+
+- Correction to the v0.40.0 notes: only the 2 charts by context length have a warm-up run before their 32K point. The
+  chart by release still takes its 32K point from a cold run. The notes also said that the cold v0.39.0 point was low.
+  One check gave 65.2 tok/s on a cold first run and 68.3 tok/s computed for a warm run (4.05 pack, decode at 32K),
+  but the v0.40.0 runs do not show this effect clearly.
+- The speed table, the charts by context length, the chart by release, and the long-context table in the README give
+  the measured numbers of this release.
+
 ## v0.40.0 (2026-11-28)
 
 Release v0.40.0 makes bulk prefill faster: its MoE kernels decode the weights in a new instruction order. The output

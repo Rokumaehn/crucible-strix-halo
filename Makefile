@@ -11,6 +11,8 @@ CPPFLAGS ?=
 LDFLAGS ?=
 LDLIBS ?= -pthread
 SANITIZERS ?=
+# Strip build-host absolute paths from __FILE__ and debug info in engine binaries without changing HIPFLAGS/CPPFLAGS defaults.
+PREFIX_MAP_FLAGS := -ffile-prefix-map=$(abspath .)=. -ffile-prefix-map=$(abspath $(ROCM_PATH))=/opt/rocm
 
 # These probes require an archived reference header, not the current engine.
 PINNED_HC_SOURCES := bench/isa_hc_regs.hip bench/isa_hc_pitch.hip bench/isa_hc_bounds.hip
@@ -28,7 +30,7 @@ CPU_TESTS += build/bench/static_layout build/bench/test_migration_wait
 # headers as prerequisites: one header edit would rebuild every program (34 min to 3 h).
 DEPFILES := $(addsuffix .d,$(HIP_BINARIES) $(PINNED_HC_BINARIES) $(CPU_BINARIES))
 
-.PHONY: FORCE install-hooks update rollback isa-check kernel-regs split-groups split-facts all engine binaries benchmarks cpu-tests gpu-tests test test-fast release-engine test-server test-service test-cpu test-reference test-gpu help
+.PHONY: FORCE update rollback qwen4-engine isa-check split-groups split-facts all engine binaries benchmarks cpu-tests gpu-tests test test-fast release-engine test-server test-service test-cpu test-reference test-gpu help print-constraint-build print-constraint-run print-cpp-non-constraint-build print-cpp-non-constraint-run
 all: engine
 engine: build/engine/crucible
 binaries: $(HIP_BINARIES) $(CPU_BINARIES)
@@ -94,22 +96,22 @@ XGR_PATCHED := $(XGR_DIR)/cpp/json_schema_converter.cc
 XGR_PATCH_json_schema_converter := third_party/patches/xgrammar/0001-bounded-string-control-characters.patch
 $(patsubst %.cc,build/%.o,$(filter-out $(XGR_PATCHED),$(XGR_SOURCES))): build/%.o: %.cc Makefile
 	@mkdir -p $(@D)
-	$(CXX) -std=c++17 -O2 -fPIC $(XGR_DEFINES) $(XGR_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
+	$(CXX) -std=c++17 -O2 -fPIC $(PREFIX_MAP_FLAGS) $(XGR_DEFINES) $(XGR_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
 build/patched/$(XGR_DIR)/cpp/json_schema_converter.cc: $(XGR_DIR)/cpp/json_schema_converter.cc $(XGR_PATCH_json_schema_converter) tools/vendor_patch.py
 	python3 -I tools/vendor_patch.py $< $(XGR_PATCH_json_schema_converter) $@ --path $<
 build/$(XGR_DIR)/cpp/json_schema_converter.o: build/patched/$(XGR_DIR)/cpp/json_schema_converter.cc Makefile
 	@mkdir -p $(@D)
-	$(CXX) -std=c++17 -O2 -fPIC $(XGR_DEFINES) -iquote $(XGR_DIR)/cpp -fmacro-prefix-map=build/patched/= $(XGR_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
+	$(CXX) -std=c++17 -O2 -fPIC $(PREFIX_MAP_FLAGS) $(XGR_DEFINES) -iquote $(XGR_DIR)/cpp -fmacro-prefix-map=build/patched/= $(XGR_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
 # -isystem: the codec reads the mask cache of a compiled grammar (third_party/xgrammar/cpp/compiled_grammar_impl.h).
 build/engine/runtime/constraint_xgr.o: engine/runtime/constraint_xgr.cc Makefile
 	@mkdir -p $(@D)
-	$(CXX) -std=c++20 -O2 -g -fPIC $(XGR_DEFINES) -isystem $(XGR_DIR)/cpp $(XGR_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
+	$(CXX) -std=c++20 -O2 -g -fPIC $(PREFIX_MAP_FLAGS) $(XGR_DEFINES) -isystem $(XGR_DIR)/cpp $(XGR_INCLUDES) -MMD -MP -MF $@.d -c $< -o $@
 $(CONSTRAINT_HELPER): engine/runtime/constraint_helper_main.cc $(CONSTRAINT_CORE) Makefile
 	@mkdir -p $(@D)
-	$(CXX) -std=c++20 -O2 -s -MMD -MP -MF $@.d $< $(CONSTRAINT_CORE) -pthread -o $@
+	$(CXX) -std=c++20 -O2 -s $(PREFIX_MAP_FLAGS) -MMD -MP -MF $@.d $< $(CONSTRAINT_CORE) -pthread -o $@
 build/engine/runtime/constraint_helper_image.o: engine/runtime/constraint_helper_image.cc Makefile
 	@mkdir -p $(@D)
-	$(CXX) -std=c++20 -O2 -fPIC -MMD -MP -MF $@.d -c $< -o $@
+	$(CXX) -std=c++20 -O2 -fPIC $(PREFIX_MAP_FLAGS) -MMD -MP -MF $@.d -c $< -o $@
 build/engine/runtime/constraint_helper_image_data.o: engine/runtime/constraint_helper_image.S $(CONSTRAINT_HELPER) Makefile
 	@mkdir -p $(@D)
 	$(CXX) -c -DGRAMMAR_HELPER_PATH='"$(CONSTRAINT_HELPER)"' $< -o $@
@@ -120,10 +122,24 @@ FORCE:
 $(CONSTRAINT_SETTINGS): FORCE
 	@$(PYTHON) -I tools/release_engine.py lib-settings --out $@ --cxx='$(call shq,$(CXX))' --xgr-defines='$(call shq,$(XGR_DEFINES))' --xgr-includes='$(call shq,$(XGR_INCLUDES))'
 $(CONSTRAINT_OBJECTS) $(CONSTRAINT_HELPER): $(CONSTRAINT_SETTINGS)
-CONSTRAINT_TESTS := build/tests/constraint_test build/tests/constraint_property_test build/tests/constraint_session_test build/tests/constraint_guard_test build/tests/constraint_hostile_test build/tests/constraint_fuzz_runner build/tests/constraint_text_check
+CONSTRAINT_TESTS := build/tests/constraint_test build/tests/constraint_property_test build/tests/constraint_session_test build/tests/constraint_guard_test build/tests/constraint_hostile_test build/tests/constraint_fuzz_runner build/tests/constraint_text_check build/tests/phase_sampling_test
 # The guard test compares the helper's grammars with an in-process compile, so it includes the library headers.
 build/tests/constraint_guard_test build/tests/constraint_fuzz_runner: CPPFLAGS += $(XGR_DEFINES) $(XGR_INCLUDES)
 $(CONSTRAINT_TESTS): $(CONSTRAINT_LIB)
+ADDON_LIB := build/engine/runtime/libcrucible_addon.a
+ADDON_LDLIBS := -Wl,-L$(dir $(ADDON_LIB)),-lcrucible_addon
+build/engine/runtime/addon_pipeline.o: engine/runtime/addon_pipeline.cc engine/runtime/addon_pipeline.h Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SANITIZERS) $(PREFIX_MAP_FLAGS) -std=c++20 -fPIC -UNDEBUG -MMD -MP -MF $@.d -c $< -o $@
+$(ADDON_LIB): build/engine/runtime/addon_pipeline.o
+	@mkdir -p $(@D)
+	rm -f $@ && ar rcs $@ $^
+ifneq ($(wildcard engine/runtime/addon_pipeline.cc),)
+$(filter build/tests/%,$(CPU_BINARIES)): $(ADDON_LIB)
+$(filter build/tests/%,$(CPU_BINARIES)): LDLIBS += $(ADDON_LIB)
+$(HIP_BINARIES) build/engine/crucible.mono build/engine/crucible-qwen4: $(ADDON_LIB)
+$(HIP_BINARIES) build/engine/crucible.mono build/engine/crucible-qwen4: LDLIBS += $(ADDON_LDLIBS)
+endif
 # A host-linker option, not the archive path or a plain -l: hipcc compiles every input file after its -x hip as
 # device source, and it unbundles a -l archive for the device link (tools/devsplit.py does not run that step).
 CONSTRAINT_LDLIBS := -Wl,-L$(dir $(CONSTRAINT_LIB)),-lcrucible_constraint
@@ -131,11 +147,17 @@ $(CONSTRAINT_TESTS): LDLIBS += $(CONSTRAINT_LDLIBS)
 # The stub trees of the build-recipe tests (tests/test_hipcc_series.py, test_hipcc_checked.py, test_sec_server.py) hold
 # no constraint source, so they build no library. A real tree always holds it: engine.hip does not link without it.
 ifneq ($(wildcard engine/runtime/constraint_xgr.cc),)
-build/engine/crucible build/engine/crucible.mono: $(CONSTRAINT_LIB)
-build/engine/crucible build/engine/crucible.mono: LDLIBS += $(CONSTRAINT_LDLIBS)
+build/engine/crucible build/engine/crucible.mono build/engine/crucible-qwen4: $(CONSTRAINT_LIB)
+build/engine/crucible build/engine/crucible.mono build/engine/crucible-qwen4: LDLIBS += $(CONSTRAINT_LDLIBS)
 endif
 
-ENGINE_FLAGS = $(CPPFLAGS) $(HIPFLAGS) -std=c++20 --offload-arch=$(GPU_ARCH) --rocm-path=$(ROCM_PATH) -I$(ROCM_PATH)/include -MMD -MP -MF $@.d $< $(LDFLAGS) $(LDLIBS)
+# The Qwen4-35B-A3B engine: compiled with Qwen4 geometry and native FP8/BF16 kernels (-DQWEN4_MODEL_TARGET=1).
+qwen4-engine: build/engine/crucible-qwen4
+build/engine/crucible-qwen4: engine/engine.hip Makefile $(CONSTRAINT_LIB)
+	@mkdir -p $(@D)
+	$(HIPCC_CHECKED) $(HIPCC) -DQWEN4_MODEL_TARGET=1 $(CPPFLAGS) $(HIPFLAGS) $(PREFIX_MAP_FLAGS) -std=c++20 --offload-arch=$(GPU_ARCH) --rocm-path=$(ROCM_PATH) -I$(ROCM_PATH)/include -MMD -MP -MF $@.d $< $(LDFLAGS) $(LDLIBS) -o $@
+
+ENGINE_FLAGS = $(CPPFLAGS) $(HIPFLAGS) $(PREFIX_MAP_FLAGS) -std=c++20 --offload-arch=$(GPU_ARCH) --rocm-path=$(ROCM_PATH) -I$(ROCM_PATH)/include -MMD -MP -MF $@.d $< $(LDFLAGS) $(LDLIBS)
 # Every hipcc recipe runs through tools/hipcc_checked.sh: hipcc exits 0 when its clang child is killed (out of memory),
 # so the helper removes the old output first and fails when the compiler leaves none.
 HIPCC_CHECKED = bash tools/hipcc_checked.sh $@
@@ -187,8 +209,17 @@ endif
 build/engine/crucible.mono: engine/engine.hip Makefile
 	@mkdir -p $(@D)
 	$(ENGINE_HIPCC) -o $@
-isa-check: build/engine/crucible build/engine/crucible.mono
-	$(PYTHON) -I tools/isa_diff.py same build/engine/crucible.mono build/engine/crucible
+isa-check:
+ifeq ($(SPLIT),0)
+	@echo "isa-check: SKIP (SPLIT=0 builds plain hipcc; refusing tautological plain-vs-plain comparison)"
+else
+	@if $(HIPCC_SERIES) clang24 --hipcc='$(call shq,$(HIPCC))'; then \
+		echo "isa-check: SKIP (hipcc is clang 24 / ROCm 10.x: gated build is plain hipcc, refusing tautological plain-vs-plain comparison)"; \
+	else \
+		$(MAKE) build/engine/crucible build/engine/crucible.mono && \
+		$(PYTHON) -I tools/isa_diff.py same build/engine/crucible.mono build/engine/crucible; \
+	fi
+endif
 split-groups: engine/engine.hip
 	@test -n "$(CHANGED)" || { echo 'Set CHANGED=<file with the names of the changed kernels>.' >&2; exit 2; }
 	$(PYTHON) -I tools/devsplit.py --derive $(CHANGED) --groups $(SPLIT_GROUPS) --out build/engine/crucible --work build/engine/split-derive --hipcc $(HIPCC) -- $(ENGINE_FLAGS)
@@ -199,13 +230,32 @@ build/%: %.hip Makefile
 	@mkdir -p $(@D)
 	$(HIPCC_CHECKED) $(HIPCC) $(CPPFLAGS) $(HIPFLAGS) -std=c++20 --offload-arch=$(GPU_ARCH) --rocm-path=$(ROCM_PATH) -I$(ROCM_PATH)/include -MMD -MP -MF $@.d $< $(LDFLAGS) $(LDLIBS) -o $@
 
-build/%: %.cpp Makefile
-	@mkdir -p $(@D)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SANITIZERS) -std=c++20 -UNDEBUG -MMD -MP -MF $@.d $< $(LDFLAGS) $(LDLIBS) -o $@
+build/tests/qwen4_dflash2_test.o: CPPFLAGS += -DCRUCIBLE_REPO_ROOT='"$(abspath .)"'
 
-build/%: %.cc Makefile
+.SECONDARY: $(addsuffix .o,$(CPU_BINARIES))
+build/%.o: %.cpp Makefile
 	@mkdir -p $(@D)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SANITIZERS) -std=c++20 -UNDEBUG -MMD -MP -MF $@.d $< $(LDFLAGS) $(LDLIBS) -o $@
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SANITIZERS) -std=c++20 -UNDEBUG -MMD -MP -MF $(patsubst %.o,%.d,$@) -c $< -o $@
+
+build/%.o: %.cc Makefile
+	@mkdir -p $(@D)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SANITIZERS) -std=c++20 -UNDEBUG -MMD -MP -MF $(patsubst %.o,%.d,$@) -c $< -o $@
+
+build/%: build/%.o
+	@mkdir -p $(@D)
+	$(CXX) $(SANITIZERS) $< $(LDFLAGS) $(LDLIBS) -o $@
+
+print-constraint-build:
+	@printf '%s\n' $(sort $(filter $(CPU_BINARIES),$(CONSTRAINT_TESTS)))
+
+print-constraint-run:
+	@printf '%s\n' $(sort $(filter $(CPU_TESTS),$(CONSTRAINT_TESTS)))
+
+print-cpp-non-constraint-build:
+	@printf '%s\n' $(sort $(filter-out $(CONSTRAINT_TESTS),$(filter build/tests/%,$(CPU_BINARIES)) $(CPU_TESTS)))
+
+print-cpp-non-constraint-run:
+	@printf '%s\n' $(sort $(filter-out $(CONSTRAINT_TESTS),$(CPU_TESTS)))
 
 # make update: move this checkout to the newest release, rebuild and self-test (CKPT=<model folder> adds the GPU
 # test). make rollback: undo the last update. tools/update.sh has the rules. MAKEFLAGS is cleared so that the
@@ -256,7 +306,7 @@ test-service:
 test-cpu: cpu-tests
 	@set -eu; for test in $(CPU_TESTS); do echo "TEST $$test"; "$$test"; done
 	build/tests/draft_vocab_test tests/data/draft/blocks65536.txt
-	CXX="$(CXX)" $(PYTHON) -m unittest discover -s tests -p 'test_*.py'
+	CXX="$(CXX)" $(PYTHON) -m pytest -q -p no:cacheprovider -n $(TEST_JOBS) tests
 	$(PYTHON) -m pytest -q -n $(TEST_JOBS) server/tests
 	$(PYTHON) -m pytest -q -p no:cacheprovider tools/tests/test_isa_diff.py
 	# Own run: the ngram16 tools import their sibling modules (common, codec) by plain name.
@@ -276,4 +326,4 @@ test-gpu: engine
 help:
 	@printf '%s\n' 'make: build the engine' 'make update: move to the newest release (CKPT=<model folder> adds the GPU self-test); make rollback: undo it' 'make binaries: build standard C++ and HIP binaries' 'make release-engine: build the engine for the release tag and write the release files to dist/' 'make test-fast: C++ unit tests and tests/ on 8 workers (the edit loop)' 'make test-server: server/tests on 8 workers' 'make test-service: systemd fault tests and the dry run of the night driver (needs a user session)' 'make test-cpu: run all offline CPU tests' 'make test-reference: run optional PyTorch CPU codec tests' 'make test-gpu GATE_ARGS="...": run shared manual gates' 'See docs/BUILD.md for dependencies and options.'
 
--include $(DEPFILES) build/engine/crucible.mono.d
+-include $(DEPFILES) build/engine/crucible.mono.d build/engine/crucible-qwen4.d

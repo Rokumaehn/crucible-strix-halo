@@ -45,24 +45,33 @@ struct ConversationStateIO {
     if (trunk != Layout(state, false)) return {};
     size_t offset = 0;
     for (const auto& span : state.FixedSpans()) offset += span.bytes;
-    std::vector<SharedSpan> shared;
-    for (const auto& [l, c] : state.qc) {
-      if (l == kLayers) continue;
-      const size_t kv = held_rows * 512 * sizeof(__half), raw = QsaRawSnapshotBytes(c.raw_slots, held_rows);
-      const size_t pool = QsaPoolFloats(int(held_rows)) * sizeof(float);
-      shared.push_back({c.k, offset, rows * 512 * sizeof(__half)});
-      shared.push_back({c.v, offset + kv, rows * 512 * sizeof(__half)});
-      if (!c.raw_slots) shared.push_back({c.ik_raw, offset + 2 * kv, QsaRawSnapshotBytes(0, rows)});
-      shared.push_back({c.ik_pool, offset + 2 * kv + raw, QsaPoolFloats(int(rows)) * sizeof(float)});
-      offset += 2 * kv + raw + pool;
-    }
-    // The rest of the base: its MTP rows (if any) and the two stacks. Another size means another layout: share nothing.
     const auto mtp = std::find_if(held.qsa_layout.begin(), held.qsa_layout.end(),
                                   [](const auto& item) { return item.first == kLayers; });
     const size_t mpos = size_t(std::max(held.resume.mpos, 0));
-    if (mtp != held.qsa_layout.end())
-      offset += 2 * mpos * 512 * sizeof(__half) + QsaRawSnapshotBytes(mtp->second, mpos) +
-                (mpos ? QsaPoolFloats(int(mpos)) * sizeof(float) : 0);
+    const size_t mtp_bytes = (mtp != held.qsa_layout.end())
+                                 ? (2 * mpos * 512 * sizeof(__half) + QsaRawSnapshotBytes(mtp->second, mpos) +
+                                    (mpos ? QsaPoolBytes(int(mpos)) : 0))
+                                 : 0;
+    bool mtp_accounted = (mtp == held.qsa_layout.end());
+    std::vector<SharedSpan> shared;
+    for (const auto& [l, c] : state.qc) {
+      // Spans() serializes qc in ascending map-key order (0..47, 48=MTP, 1000+=looped QSA).
+      // Account for MTP bytes at key kLayers so looped QSA offsets stay exact (W10-C2).
+      if (!mtp_accounted && l >= kLayers) {
+        offset += mtp_bytes;
+        mtp_accounted = true;
+      }
+      if (l == kLayers) continue;
+      const size_t kv = held_rows * 512 * sizeof(__half), raw = QsaRawSnapshotBytes(c.raw_slots, held_rows);
+      const size_t pool = QsaPoolBytes(int(held_rows));
+      shared.push_back({c.k, offset, rows * 512 * sizeof(__half)});
+      shared.push_back({c.v, offset + kv, rows * 512 * sizeof(__half)});
+      if (!c.raw_slots) shared.push_back({c.ik_raw, offset + 2 * kv, QsaRawSnapshotBytes(0, rows)});
+      shared.push_back({c.ik_pool, offset + 2 * kv + raw, QsaPoolBytes(int(rows))});
+      offset += 2 * kv + raw + pool;
+    }
+    // The rest of the base: trailing MTP rows (when no looped QSA layers >= kLayers exist) and the two stacks.
+    if (!mtp_accounted) offset += mtp_bytes;
     offset += sizeof(float) * (kMaxRows + 1) * kWide + sizeof(float) * kWide;
     if (offset != held.bytes.size()) return {};
     return shared;
@@ -133,7 +142,7 @@ struct ConversationStateIO {
   }
   // The MTP rows that a restore allocates the MTP cache for (the snapshot holds them; the stream does not yet).
   static size_t MtpBytes(const SequenceState& state, size_t n) {
-    return n * 2048 + QsaRawSnapshotBytes(state.compact_state ? kQsaRawSlots : 0, n) + QsaPoolFloats(int(n)) * sizeof(float);
+    return n * 2048 + QsaRawSnapshotBytes(state.compact_state ? kQsaRawSlots : 0, n) + QsaPoolBytes(int(n));
   }
   // The bytes that Save copies for `rows` rows of this stream, with MTP rows up to `rows` when `mtp`, also before the
   // stream has its MTP cache.
@@ -331,6 +340,7 @@ struct ConversationStateIO {
     if (mtp) {
       auto expected = Layout(state, false);
       expected.emplace_back(kLayers, state.compact_state ? kQsaRawSlots : 0);
+      std::sort(expected.begin(), expected.end());
       if (expected != snapshot.qsa_layout) throw std::runtime_error("snapshot raw cache layout changed");
     }
     size_t total = 0;
@@ -343,6 +353,10 @@ struct ConversationStateIO {
     state.Reset();
     CopySnapshotSpans(spans, snapshot.bytes, false);
     state.gdn_lazy = true;  // the saved GDN state may hold a lazy scale
+    [](auto& s) {
+      if constexpr (requires { s.gdn_bf16; }) s.gdn_bf16 = false;
+      if constexpr (requires { s.gdn_bf16_unknown; }) s.gdn_bf16_unknown = true;
+    }(state);
     state.hist = snapshot.hist;
     state.retained = snapshot.retained;
     if (!snapshot.resume.logits.empty()) {

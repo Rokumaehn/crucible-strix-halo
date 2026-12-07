@@ -765,6 +765,8 @@ void MoeSgEngineLaunch(const LinJob* gu, const LinJob* dn, unsigned* ctl, int pa
 // defaults of MoeSgGrid and MoeSgEngineLaunch). This ties the defaults to MoeSgModeShape(3).
 constexpr MoeSgShape kSgModeShape12 = MoeSgModeShape(kMoeB128Hold);
 static_assert(kSgModeShape12.waves > 0 && (kSgModeShape12.opt & 8) != 0);
+static_assert((kHidden / 64) % kSgModeShape12.depth == 0 && (kMoeInter / 64) % kSgModeShape12.depth == 0,
+              "MoeSgModeShape(12).depth must divide both kHidden/64 and kMoeInter/64");
 static_assert(MoeSgModeShape(kMoeB128Stream).depth == kSgDepth && MoeSgModeShape(kMoeB128Stream).np == kSgNp &&
               MoeSgModeShape(kMoeB128Stream).waves == 0 && MoeSgModeShape(kMoeB128Stream).opt == 0);
 
@@ -788,6 +790,10 @@ int MoeSgModeGrid(int mode) {
   return mode == kMoeB128Hold ? MoeSgGrid<R, MUT, s.depth, s.waves, s.np, kSgDepthK6, s.opt>() : MoeSgGrid<R, MUT>();
 }
 
+#if defined(MODULAR_BUILD) && !defined(MODULAR_DECODE_MOE_SG_TU)
+void MoeSgCheckGrids(int mode);
+void LaunchMoeSgModeModular(int R, int mode, const LinJob* gu, const LinJob* dn, unsigned* ctl, int pass_rows);
+#else
 // Start-up check of the active mode (called where MoeSgCtlNeeded(mode) allocates the control words): the instance of
 // every R the engine can launch, MoeSgFirstR to kMaxRows. Only the shape of the active mode is checked; the other
 // shape is never launched.
@@ -795,8 +801,12 @@ template <int... I>
 void MoeSgCheckGridsOf(int mode, std::integer_sequence<int, I...>) {
   (MoeSgModeGrid<MoeSgFirstR + I>(mode), ...);
 }
-inline void MoeSgCheckGrids(int mode) {
+#ifndef MODULAR_BUILD
+inline
+#endif
+void MoeSgCheckGrids(int mode) {
   MoeSgCheckGridsOf(mode, std::make_integer_sequence<int, kMaxRows - MoeSgFirstR + 1>());
 }
+#endif  // MODULAR_BUILD && !MODULAR_DECODE_MOE_SG_TU
 
 }  // namespace crucible

@@ -7,6 +7,7 @@
 #include "../runtime/sampling.h"
 #include "../runtime/tenant.h"
 #include "../runtime/ablate_request.h"
+#include "../runtime/addon_pipeline.h"
 #include "../runtime/rope_policy.h"
 #include "logprobs.h"
 #include "../runtime/constraint.h"
@@ -33,6 +34,10 @@ struct ServeRequest : DecodePolicy {
   std::string cache_tail = "auto";
   std::vector<int> stop_ids{kEos, 248046};
   sampling::Options sampling;
+  // Phase-dependent sampling: optional output-phase options applied after `think_end_id` is emitted.
+  std::optional<sampling::Options> output_sampling;
+  int think_end_id = -1;
+  bool in_thinking = false;
   // The scoring position: 0 is off. N asks for the first token's top-N log-probabilities.
   int top_logprobs = 0;
   // Only `serve --vision 1` accepts images (docs: server/README.md).
@@ -43,8 +48,12 @@ struct ServeRequest : DecodePolicy {
   // slot and disk match stays inside it. Never logged.
   StateTenant tenant = kLocalTenant;
   // 1: an ablated request (CRUCIBLE_ABLATE_MODE=request only). Its tenant is then
-  // AblatedTenant of the named one, so no state crosses the modes.
+  // derived by DeriveAddonTenant, so no state crosses the modes.
   int ablate = 0;
+  // 0: stock; 1: coda-only control; 2..8: looped core passes. Mirrors addons.loop_passes().
+  int loop_passes = 0;
+  // Canonical immutable runtime addon set (loop, ablate, LoRA, steering).
+  AddonSet addons;
   // Structured output: the grammar of the output; none for a request without one.
   // constraint_from: where the output starts in ids (a continuation job replays ids[constraint_from:]); -1: at the end.
   std::optional<ConstraintSpec> constraint;
@@ -55,6 +64,7 @@ struct ServeRequest : DecodePolicy {
   // is then RopeTenant of `plain_tenant`, so no state crosses the modes; a plain request keeps its tenant.
   RopeMode rope = RopeMode::Plain;
   StateTenant plain_tenant = kLocalTenant;  // the tenant before the mode (Way A crossing count only)
+  StateTenant base_tenant = kLocalTenant;   // the tenant before addon and RoPE derivation
 };
 // The constraint object of the request line: {"kind": ..., "spec": "<JSON text>", "reasoning": 0|1}.
 inline ConstraintSpec ParseConstraintSpec(st::Scanner& scanner) {
@@ -78,6 +88,43 @@ inline ConstraintSpec ParseConstraintSpec(st::Scanner& scanner) {
   if (spec.kind != "json_schema" && spec.kind != "json_object" && spec.kind != "structural_tag")
     throw std::runtime_error("constraint kind must be json_schema, json_object or structural_tag");
   return spec;
+}
+struct OutputSamplingPatch {
+  std::optional<double> temperature, top_p, min_p, presence_penalty, frequency_penalty, repetition_penalty;
+  std::optional<int> top_k;
+  sampling::Options Apply(const sampling::Options& base) const {
+    sampling::Options out = base;
+    if (temperature) out.temperature = *temperature;
+    if (top_k) out.top_k = *top_k;
+    if (top_p) out.top_p = *top_p;
+    if (min_p) out.min_p = *min_p;
+    if (presence_penalty) out.presence_penalty = *presence_penalty;
+    if (frequency_penalty) out.frequency_penalty = *frequency_penalty;
+    if (repetition_penalty) out.repetition_penalty = *repetition_penalty;
+    return out;
+  }
+};
+inline int RequestInt(st::Scanner& scanner);
+inline OutputSamplingPatch ParseOutputSamplingPatch(st::Scanner& scanner) {
+  OutputSamplingPatch patch;
+  std::set<std::string> fields;
+  scanner.Expect('{');
+  while (!scanner.Peek('}')) {
+    const std::string key = scanner.Str();
+    if (!fields.insert(key).second) throw std::runtime_error("duplicate output_sampling field");
+    scanner.Expect(':');
+    if (key == "temperature") patch.temperature = scanner.Real();
+    else if (key == "top_k") patch.top_k = RequestInt(scanner);
+    else if (key == "top_p") patch.top_p = scanner.Real();
+    else if (key == "min_p") patch.min_p = scanner.Real();
+    else if (key == "presence_penalty") patch.presence_penalty = scanner.Real();
+    else if (key == "frequency_penalty") patch.frequency_penalty = scanner.Real();
+    else if (key == "repetition_penalty") patch.repetition_penalty = scanner.Real();
+    else throw std::runtime_error("unknown output_sampling field; check the serve protocol documentation");
+    scanner.Separator('}');
+  }
+  scanner.Expect('}');
+  return patch;
 }
 // A tenant field that is not 64 hex characters. Only that request is refused (the batch line: a recoverable open
 // error); its message is fixed and holds no part of the value.
@@ -105,6 +152,36 @@ inline std::vector<int> RequestIds(st::Scanner& scanner) {
   }
   return ids;
 }
+inline std::vector<std::string> RequestStrings(st::Scanner& scanner) {
+  std::vector<std::string> values;
+  scanner.Expect('[');
+  while (!scanner.Peek(']')) {
+    if (values.size() >= 64) throw std::runtime_error("addon identifier list exceeds 64 entries");
+    values.push_back(scanner.Str());
+    scanner.Separator(']');
+  }
+  scanner.Expect(']');
+  return values;
+}
+// Returns the canonical AddonSet for `request`, synthesizing one if a C++ caller set legacy fields directly.
+inline AddonSet RequestAddons(const ServeRequest& request) {
+  if (request.ablate != 0 && request.ablate != 1)
+    throw std::invalid_argument("ablate must be 0 or 1");
+  if (request.loop_passes < kAddonMinLoopPasses || request.loop_passes > kAddonMaxLoopPasses)
+    throw std::invalid_argument("loop_passes must be in [0, 8]");
+  if (!request.addons.IsStock()) {
+    if ((request.ablate != 0) != request.addons.ablate() ||
+        request.loop_passes != request.addons.loop_passes()) {
+      throw std::invalid_argument("request ablate/loop_passes fields disagree with request.addons");
+    }
+    return request.addons;
+  }
+  if (request.ablate == 0 && request.loop_passes == 0) return request.addons;
+  AddonSet::Spec spec;
+  spec.ablate = request.ablate == 1;
+  spec.loop_passes = request.loop_passes;
+  return AddonSet::Make(std::move(spec));
+}
 inline ServeRequest ParseServeRequest(const std::string& line, int ctx, const DecodePolicy& defaults = {}) {
   st::Scanner scanner(line, "request", true);
   ServeRequest request;
@@ -112,6 +189,8 @@ inline ServeRequest ParseServeRequest(const std::string& line, int ctx, const De
   std::set<std::string> fields;
   std::optional<std::string> tenant;
   std::optional<std::string> rope_word;  // Y2: the server's mode of the request (a YaRN server only)
+  std::optional<OutputSamplingPatch> output_patch;
+  AddonSet::Spec addon_spec;
   scanner.Expect('{');
   while (!scanner.Peek('}')) {
     const std::string key = scanner.Str();
@@ -149,6 +228,13 @@ inline ServeRequest ParseServeRequest(const std::string& line, int ctx, const De
     else if (key == "frequency_penalty") request.sampling.frequency_penalty = scanner.Real();
     else if (key == "repetition_penalty") request.sampling.repetition_penalty = scanner.Real();
     else if (key == "penalty_prompt") request.sampling.penalty_prompt = RequestInt(scanner);
+    else if (key == "output_sampling") output_patch = ParseOutputSamplingPatch(scanner);
+    else if (key == "think_end_id") request.think_end_id = RequestInt(scanner);
+    else if (key == "in_thinking") {
+      const int value = RequestInt(scanner);
+      if (value != 0 && value != 1) throw std::runtime_error("in_thinking must be 0 or 1");
+      request.in_thinking = value == 1;
+    }
     else if (key == "top_logprobs") request.top_logprobs = RequestInt(scanner);
     else if (key == "images") request.images = ParseImages(scanner);
     else if (key == "constraint") request.constraint = ParseConstraintSpec(scanner);
@@ -158,7 +244,17 @@ inline ServeRequest ParseServeRequest(const std::string& line, int ctx, const De
       if (request.ablate < 0 || request.ablate > 1) throw std::runtime_error("ablate must be 0 or 1");
       if (request.ablate && !AblateRequestMode())
         throw std::runtime_error("ablate needs an engine started with CRUCIBLE_ABLATE_MODE=request");
+      addon_spec.ablate = request.ablate == 1;
     }
+    else if (key == "ablate_id") addon_spec.ablate_id = scanner.Str();
+    else if (key == "loop_passes") {
+      addon_spec.loop_passes = RequestInt(scanner);
+      if (addon_spec.loop_passes < kAddonMinLoopPasses || addon_spec.loop_passes > kAddonMaxLoopPasses)
+        throw std::runtime_error("loop_passes must be in [0, 8]");
+    }
+    else if (key == "loop_id") addon_spec.loop_id = scanner.Str();
+    else if (key == "lora_ids") addon_spec.lora_ids = RequestStrings(scanner);
+    else if (key == "steer_ids") addon_spec.steer_ids = RequestStrings(scanner);
     // A tenant that is not one JSON string (another type, or a second tenant field) is a bad tenant: the empty value
     // fails ParseTenantHex below, so only this request is refused, with the fixed message.
     else if (key == "rope") rope_word = scanner.Str();
@@ -189,17 +285,36 @@ inline ServeRequest ParseServeRequest(const std::string& line, int ctx, const De
   CheckImages(request.images, request.ids);
   CheckDecodePolicy(request);
   if (const std::string error = request.sampling.Error(kVocab); !error.empty()) throw std::runtime_error(error);
+  if (output_patch) {
+    request.output_sampling = output_patch->Apply(request.sampling);
+    if (const std::string error = request.output_sampling->Error(kVocab); !error.empty())
+      throw std::runtime_error(error);
+  }
+  if (fields.contains("think_end_id") && (request.think_end_id < 0 || request.think_end_id >= kVocab))
+    throw std::runtime_error("think_end_id must be in [0, vocabulary)");
+  if (request.in_thinking && request.output_sampling && request.think_end_id < 0)
+    throw std::runtime_error("in_thinking with output_sampling requires think_end_id");
+  if (request.output_sampling && request.top_logprobs)
+    throw std::runtime_error("top_logprobs is not supported with output_sampling");
   if (request.sampling.penalty_prompt > int64_t(request.ids.size()))
     throw std::runtime_error("penalty_prompt must be -1 or a prompt length");
   if (!RequestFitsContext(request.ids.size(), request.max_tokens, ctx))
     throw std::runtime_error("nonempty prompt and positive max_tokens must fit the configured context");
+  try {
+    request.addons = AddonSet::Make(std::move(addon_spec));
+  } catch (const std::invalid_argument& error) {
+    throw std::runtime_error(error.what());
+  }
+  request.ablate = request.addons.ablate() ? 1 : 0;
+  request.loop_passes = request.addons.loop_passes();
   // Last, so that a refused tenant means the rest of the request is valid.
   if (tenant) {
     const auto parsed = ParseTenantHex(*tenant);
     if (!parsed) throw ServeTenantError("tenant must be 64 hex characters");
     request.tenant = *parsed;
   }
-  if (request.ablate) request.tenant = AblatedTenant(request.tenant);
+  request.base_tenant = request.tenant;
+  request.tenant = DeriveAddonTenant(request.tenant, request.addons);
   // Y2: the mode is fixed here, at the open, by the request's own length. A process without a YaRN word has only
   // plain requests, so this leaves every field of today's request unchanged.
   const RopeSetting rope = RopeSettingFromEnv();

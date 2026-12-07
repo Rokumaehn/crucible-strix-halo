@@ -27,6 +27,11 @@ CKPT="$PWD/models/Qwen3.8-Flash-Next-exl3-3.05bpw_h5_ng5"
 python -m server "$CKPT" --engine build/engine/crucible --ctx 32768
 ```
 
+Without `--ctx`, the server uses 262144 tokens, the highest context without YaRN.
+The batched server then also uses a 9700 MiB conversation cache with `--host-reserve-mib 11264`, as `./crucible start`.
+`--serial` keeps the cache off.
+When the layout does not fit the free memory, the memory fit starts a smaller cache, then a lower `--ctx`, and prints why.
+
 These commands assume exclusive use of your own GPU.
 On a shared GPU, start each command through `tools/gpu-run` with a timeout.
 Stop the server with Ctrl-C after the test.
@@ -256,11 +261,12 @@ The server protects itself against a bad client:
   The penalties apply to greedy and sampled requests, before `temperature`, `top_k`, `top_p` and `min_p`.
   Null is the default value. A value outside the range gets HTTP 400 that names the field.
   A request with the default values gives the same tokens as a request without the fields.
-  With speculation on, a penalized request gives the same tokens as with `spec` 0. Logprobs stay the raw model values.
-- `max_tokens` or `max_completion_tokens`: a positive integer. The default is 128 when the request has neither field.
-  The flag `--default-max-tokens N|max` changes the default (see [Server defaults](#server-defaults)).
+  On Flash-Next, with speculation on, a penalized request gives the same tokens as with `spec` 0. For Qwen4, see
+  [docs/QWEN4.md](../docs/QWEN4.md#batch-exactness). Logprobs stay the raw model values.
+- `max_tokens` or `max_completion_tokens`: a positive integer. When the request has neither field, the default is `max`:
+  all the context room after the prompt. The flag `--default-max-tokens N|max` changes the default (see [Server defaults](#server-defaults)).
   With thinking on, the server keeps room for the answer (see below). A thinking request with a `max_tokens` below 1280
-  is served with thinking off. This includes a request with no count under the default of 128.
+  is served with thinking off. This includes a request with no count under `--default-max-tokens 128`.
   See `--min-thinking-tokens` below. Send a large value, for example 8192, for real
   thinking.
 - `stop`: one string or at most four strings, each with 1 to 4096 UTF-8 bytes.
@@ -305,7 +311,7 @@ The server protects itself against a bad client:
 - Prompt lookup is a server setting, not a request option. The server flag `--lookup N` sets the depth
   (`0` to `7`, default `7`; minimum match 8 tokens). A speculative request then also proposes earlier prompt or
   output tokens that follow the same 8 or more tokens. Use `--lookup 0` to turn it off. The output does not change.
-- `enable_thinking`: `true` or `false`. The default comes from `--default-thinking` (`off` unless set).
+- `enable_thinking`: `true` or `false`. The default comes from `--default-thinking` (`on` for a Qwen4 checkpoint, else `off`, unless set).
 - `chat_template_kwargs`: `enable_thinking`, `preserve_thinking`, and `reasoning_effort` only.
 - `reasoning_effort`: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`.
   The server maps `minimal` to `low`, and `high` and `max` to `xhigh`.
@@ -360,10 +366,12 @@ The server keeps room for the answer, with Halogen's rule (Halogen 0.11 to 0.15)
   The rule applies to a chat request with thinking on and no explicit thinking budget (from the request or `--max-thinking-tokens`).
   It applies when `max_tokens - room` is below N. The server then serves the request with thinking off.
   The prompt is the `enable_thinking: false` render, and the answer gets all of `max_tokens`.
+  On a Qwen4 checkpoint, a skipped request also takes the non-thinking model-card sampling defaults for any field not
+  set by the request or a serve flag.
   An explicit thinking budget never skips. `--thinking-answer-room 0` never skips. `--min-thinking-tokens 0` turns the rule off.
   The limit of 256 is the point where the forced close sentence (about 25 tokens) is a large part of the thinking.
   Below it, real thinking has no room.
-- With the default room, a `max_tokens` below 1280 skips thinking. This includes a request with no `max_tokens`, which gets the default of 128.
+- With the default room, a `max_tokens` below 1280 skips thinking. This includes a request with no `max_tokens` under `--default-max-tokens 128`.
   To keep thinking, send a `max_tokens` of 1280 or more, or a thinking budget.
 - With `--default-max-tokens max` or `--clamp-max-tokens`, the rule uses the final `max_tokens`. A skip counts the prompt again with thinking off.
 - The server skips only when the request fits the context both with thinking on and with thinking off.
@@ -426,9 +434,10 @@ allow-list of fields that cannot change the tokens and refuses all other unknown
 Generation stops at `<|im_end|>` (`248046`) or `<|endoftext|>` (`248044`).
 The response omits these markers from text.
 Usage counts include the generated stop token.
-The prompt and requested output must fit the configured context.
+The prompt must fit the configured context.
 Otherwise the server returns HTTP 400 with a message that contains "exceeds the context window".
-Start the server with `--clamp-max-tokens` to lower `max_tokens` to the remaining context instead.
+When the prompt fits but the prompt and `max_tokens` do not, the server lowers `max_tokens` to the remaining context
+(`--clamp-max-tokens`, the default). With `--no-clamp-max-tokens`, it returns that HTTP 400.
 
 A YaRN server (`--ctx` above 262144, or `CRUCIBLE_ROPE_MODE=auto:2|auto:4`) has a reply reserve R
 (`--yarn-reply-reserve N`, default 32768):
@@ -474,15 +483,29 @@ A field in the request always wins over a server default.
 | `--top-k` | an integer from `0` through `248320` | `0` (off) |
 | `--top-p` | a number from `0` through `1` | `1` (off) |
 | `--min-p` | a number from `0` through `1` | `0` (off) |
-| `--default-max-tokens` | an integer from `1` through `262144`, or `max` | `128` |
+| `--presence-penalty` | a number from `-2` through `2` | `0` (off) |
+| `--default-max-tokens` | an integer from `1` through `262144`, or `max` | `max` |
 
 - The server checks each value at start. A bad value stops the start with exit code 2, before the engine loads.
-- Without these flags, every request gives the same result as before.
+- Without these flags, a Flash-Next request stays greedy (temperature 0) and receives all remaining context room when
+  `max_tokens` is omitted (`--default-max-tokens max`).
+- A Qwen4 checkpoint has other defaults: the values of the Qwen4-35B-A3B model card. A request with no thinking field
+  runs with thinking on (effort `high`; `--default-thinking off` changes this). A field that the request does not send
+  gets the value of its thinking mode. A serve flag replaces the model card value, and a request field wins over both.
+
+  | Mode | temperature | top_p | top_k | min_p | presence_penalty |
+  | --- | --- | --- | --- | --- | --- |
+  | thinking | 1.0 | 0.95 | 20 | 0 | 0 |
+  | non-thinking | 0.7 | 0.80 | 20 | 0 | 1.5 |
+
+  For greedy output on Qwen4, send `temperature` 0, `top_k` 0, `top_p` 1 and `presence_penalty` 0, or start the server
+  with `--temperature 0 --top-k 0 --top-p 1 --presence-penalty 0`. A scoring request stays greedy with no penalty.
+  Sampling accepts fewer drafts than greedy decoding, so a Qwen4 request with these defaults decodes more slowly.
 - `--default-max-tokens max` gives a request that has no `max_tokens` and no `max_completion_tokens` all the
   context room after its prompt. The room is `context - prompt tokens + 1`, the same room that `--clamp-max-tokens`
   uses. The rule applies to that request only.
-- A request that sends `max_tokens` keeps the old rules. The server rejects a count that does not fit the context,
-  or lowers it when `--clamp-max-tokens` is on.
+- A request that sends `max_tokens` keeps the old rules. The server lowers a count that does not fit the context
+  (`--clamp-max-tokens`, the default), or rejects it with `--no-clamp-max-tokens`.
 - With thinking on, the answer room and the think close position use the final count. For example, a context room of 30000
   tokens gives an answer room of 4500 tokens.
 - A prompt that fills the context fails as before, with HTTP 400.
@@ -502,16 +525,20 @@ Qwen recommends sampling for thinking mode: `temperature=1.0`, `top_p=0.95`, `to
 (model card of Qwen3.8-Flash-Next, section "Best Practices"). For non-thinking mode, Qwen recommends
 `temperature=0.7`, `top_p=0.8`, `top_k=20`, `min_p=0.0`.
 The card also warns of endless repetition and suggests `presence_penalty` (from `0` to `2`), which this server applies.
-Qwen recommends sampling, not greedy decoding (the Crucible default), for thinking mode.
-Example for thinking mode, with all the context room for the output:
+Qwen recommends sampling, not greedy decoding (the Crucible default for Flash-Next), for thinking mode.
+A Qwen4 checkpoint uses its own card values by default (see above). Example for Flash-Next thinking mode, with all the context room for the output:
 
 ```bash
 python -m server "$CKPT" --engine build/engine/crucible --ctx 32768 \
   --temperature 1.0 --top-p 0.95 --top-k 20 --min-p 0 --default-max-tokens max
 ```
 
-Greedy output is the same for every run of a request. Sampled output changes with the `seed` field.
-A request that sends a `seed` still gives the same tokens each time.
+On Flash-Next, greedy output is the same for every run of a request, and a sampled request that sends a `seed` gives
+the same tokens each time. Sampled output changes with the `seed` field. On Qwen4 (`v0.42.9` release binary), greedy
+server runs matched 32 of 32 requests at 1, 4, and 8 sessions (`--spec 0` and default speculation) on FP8, `4.08`, and
+`5.05`, and seeded sampled requests with default speculation matched at 4 vs 1 sessions on FP8 and `4.08` (32 of 32);
+for the `CRUCIBLE_SPEC_SPAN=13` EXL3 known limit and full details, see
+[docs/QWEN4.md](../docs/QWEN4.md#batch-exactness).
 
 ## Image input
 
@@ -614,8 +641,8 @@ The parser validates common types, required fields, bounds, and local schema ref
 It does not implement complete JSON Schema. Structured output (`response_format` and tools with `strict: true`)
 constrains the decoding with a grammar (see `docs/OPENAI_CLIENTS.md`).
 It does not execute untrusted schema regular expressions.
-Schema processing has a shared limit of 16,384 traversal steps per request or output.
-Input schemas share limits of 4,096 JSON nodes, 128 KiB of compact UTF-8 JSON, and 512 reference entries.
+Schema processing has a shared limit of 65,536 traversal steps per request or output.
+Input schemas share limits of 16,384 JSON nodes (4,096 JSON nodes shared across schemas sent to the grammar compiler, and 16,384 traversal steps per grammar schema: `response_format` `json_schema` and `strict: true` tools), 128 KiB of compact UTF-8 JSON, and 512 reference entries.
 Nesting cannot exceed 64 levels; each reference chain cannot exceed 32 links.
 Cyclic references are not supported.
 The validator checks each schema node once and caches output matches by schema node and argument path.
@@ -673,8 +700,9 @@ Min-p compares each probability with the largest probability.
 Temperature zero ignores these filters and preserves greedy output.
 Sampling uses a keyed draw: each draw depends only on the seed, the absolute token position, and the token ID.
 Repeated identical requests with an explicit seed return identical token IDs.
-Serial, speculative, and packed batch decoding give the same sampled token IDs for the same seed
-(`engine/runtime/sampling.h`, keyed sampling law).
+On Flash-Next, serial, speculative, and packed batch decoding give the same sampled token IDs for the same seed
+(`engine/runtime/sampling.h`, keyed sampling law). For Qwen4 batch and speculation limits, see
+[docs/QWEN4.md](../docs/QWEN4.md#batch-exactness).
 
 The CLI also supports optional draft policies and the same sampling parameters.
 Use `--temperature`, `--top-k`, `--top-p`, `--min-p`, and `--seed`.

@@ -1,5 +1,5 @@
 """Validate the supported OpenAI request subset before queueing GPU work."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 import secrets
 from . import ablation
@@ -28,6 +28,10 @@ VOCAB = LEGACY_MODEL.vocab
 # serve --default-max-tokens max: a request without a count gets all the context room after its prompt (http.Service.fit).
 MAX_ALL = "max"
 MAX_COUNT = 262144
+SAMPLING_DEFAULT_FIELDS = ("temperature", "top_k", "top_p", "min_p", "presence_penalty")
+OUTPUT_SAMPLING_PRESETS = ("none", "vendor-non-thinking")
+OUTPUT_SAMPLING_FIELDS = frozenset({"temperature", "top_k", "top_p", "min_p",
+                                    "presence_penalty", "frequency_penalty", "repetition_penalty"})
 
 
 @dataclass(frozen=True)
@@ -39,6 +43,17 @@ class ServerDefaults:
     top_p: float = 1
     min_p: float = 0
     max_tokens: int | str = 128  # a count, or MAX_ALL
+    # The draft depth of a request that sends none, and the largest one. A family without a draft head (Hy4-flash:
+    # server/hy4_format.py) has 0 and 0, so its engine gets only spec 0 requests.
+    spec: int = 7
+    max_spec: int = 7
+    presence_penalty: float = 0.0
+    # The sampling of a request whose effective mode is non-thinking, when it differs (Qwen4 vendor values,
+    # qwen4_format.VENDOR_NON_THINKING); None: these defaults for both modes.
+    non_thinking: "ServerDefaults | None" = None
+    # Server default output_sampling preset applied after </think> for thinking chat requests ("none" or
+    # "vendor-non-thinking"; issue #17). "none" leaves every request unchanged.
+    output_sampling_preset: str = "none"
 
     @classmethod
     def checked(cls, **fields):
@@ -47,17 +62,30 @@ class ServerDefaults:
         for name, high in (("temperature", 2), ("top_p", 1), ("min_p", 1)):
             if name in values:
                 values[name] = number(values[name], name, 0, high)
+        if "presence_penalty" in values:
+            values["presence_penalty"] = number(values["presence_penalty"], "presence_penalty", -2, 2) + 0.0
         if "top_k" in values:
             values["top_k"] = integer(values["top_k"], "top_k", 0, VOCAB)
         if "max_tokens" in values and values["max_tokens"] != MAX_ALL:
             values["max_tokens"] = integer(values["max_tokens"], "max_tokens", 1, MAX_COUNT)
+        if "output_sampling_preset" in values and values["output_sampling_preset"] not in OUTPUT_SAMPLING_PRESETS:
+            raise ApiError("output_sampling_preset must be none or vendor-non-thinking.", "output_sampling_preset")
         return cls(**values)
 
     def describe(self):
         """The values that differ from the built-in ones, for the start line (empty when none)."""
         built_in = ServerDefaults()
-        return ", ".join(f"{name} {getattr(self, name)}" for name in ("temperature", "top_k", "top_p", "min_p", "max_tokens")
-                         if getattr(self, name) != getattr(built_in, name))
+        names = ("temperature", "top_k", "top_p", "min_p", "presence_penalty", "max_tokens")
+        text = ", ".join(f"{name} {getattr(self, name)}" for name in names if getattr(self, name) != getattr(built_in, name))
+        if self.non_thinking is not None:
+            text += "; non-thinking: " + ", ".join(f"{name} {getattr(self.non_thinking, name)}" for name in names[:5])
+        if self.output_sampling_preset != "none":
+            text += ("; " if text else "") + f"output-sampling-preset {self.output_sampling_preset}"
+        return text
+
+    def for_mode(self, thinking):
+        """The defaults of a request whose effective thinking mode is `thinking`."""
+        return self if thinking or self.non_thinking is None else self.non_thinking
 
 
 DEFAULTS = ServerDefaults()
@@ -71,6 +99,32 @@ class ApiError(ValueError):
         self.status = status
         self.code = code
         self.counts = counts
+
+@dataclass(frozen=True)
+class OutputSampling:
+    """Output-phase sampling options applied after the </think> token boundary (issue #17)."""
+    temperature: float
+    top_k: int
+    top_p: float
+    min_p: float
+    presence_penalty: float = 0.0
+    frequency_penalty: float = 0.0
+    repetition_penalty: float = 1.0
+
+    def penalized(self):
+        return (self.presence_penalty != 0.0 or self.frequency_penalty != 0.0 or
+                self.repetition_penalty != 1.0)
+
+    def engine_dict(self):
+        # Always include all three penalty keys so explicit neutral output penalties override non-neutral
+        # thinking-phase penalties in OutputSamplingPatch::Apply (review P-H1). Single-phase requests never
+        # emit output_sampling, so their payloads stay byte-identical.
+        return dict(
+            temperature=self.temperature, top_k=self.top_k, top_p=self.top_p, min_p=self.min_p,
+            presence_penalty=self.presence_penalty, frequency_penalty=self.frequency_penalty,
+            repetition_penalty=self.repetition_penalty,
+        )
+
 
 @dataclass(frozen=True)
 class Request:
@@ -135,6 +189,14 @@ class Request:
     # A continuation job of the server (think cap, end-of-turn guard): the client's prompt length. The engine counts
     # the IDs after it as output. None for the first job.
     penalty_prompt: int | None = None
+    # Sampling fields explicitly set in the client body (not defaulted). When --min-thinking-tokens switches a request
+    # from thinking to non-thinking, only fields outside this set take the non-thinking defaults.
+    supplied_sampling: frozenset = field(default=frozenset(), compare=False)
+    # Phase-dependent output sampling (issue #17): applied after </think>. None keeps single-phase behavior unchanged.
+    output_sampling: OutputSampling | None = None
+    supplied_output_sampling: bool = field(default=False, compare=False)
+    # Explicit engine phase flag for continuations (None derives from enable_thinking).
+    in_thinking: bool | None = None
 
 def rendered_tools(tools):
     """`tools` without the `strict` key of each function, or None when no function has one."""
@@ -161,23 +223,45 @@ def number(value, field, low, high):
 # (other servers take any value above 0). Null is the neutral value.
 PENALTY_FIELDS = {"presence_penalty": 0.0, "frequency_penalty": 0.0, "repetition_penalty": 1.0}
 
-def penalty(body, field):
+def penalty(body, field, param=None):
     """The field's value as a float, the neutral value for null or a missing field. -0.0 becomes 0.0."""
     value = body.get(field)
     if value is None:
         return PENALTY_FIELDS[field]
+    name = param or field
     if field == "repetition_penalty":
-        return number(value, field, 0.01, 2)
-    return number(value, field, -2, 2) + 0.0
+        return number(value, name, 0.01, 2)
+    return number(value, name, -2, 2) + 0.0
+
+
+def validate_output_sampling(raw, base, vocab):
+    """Validate an output_sampling object and inherit any omitted fields from `base`."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ApiError("output_sampling must be a JSON object.", "output_sampling")
+    unknown = set(raw) - OUTPUT_SAMPLING_FIELDS
+    if unknown:
+        name = sorted(unknown)[0]
+        raise ApiError(f"output_sampling.{name} is not supported.", "output_sampling")
+    temp = number(raw["temperature"], "output_sampling.temperature", 0, 2) if "temperature" in raw else base["temperature"]
+    top_k = integer(raw["top_k"], "output_sampling.top_k", 0, vocab) if "top_k" in raw else base["top_k"]
+    top_p = number(raw["top_p"], "output_sampling.top_p", 0, 1) if "top_p" in raw else base["top_p"]
+    min_p = number(raw["min_p"], "output_sampling.min_p", 0, 1) if "min_p" in raw else base["min_p"]
+    pen = {
+        name: penalty(raw, name, f"output_sampling.{name}") if name in raw else base[name]
+        for name in PENALTY_FIELDS
+    }
+    return OutputSampling(temperature=temp, top_k=top_k, top_p=top_p, min_p=min_p, **pen)
 
 def boolean(value, field):
     if type(value) is not bool:
         raise ApiError(f"{field} must be true or false.", field)
     return value
 
-# OpenAI-style levels mapped to the template's three. "none" turns thinking off, as on Halogen and other engines.
-EFFORTS = {"none": None, "minimal": "low", "low": "low", "medium": "medium", "high": "xhigh", "xhigh": "xhigh",
-           "max": "xhigh"}
+# OpenAI-style levels mapped to the template's three. "none" and Qwen4's "off" turn thinking off.
+EFFORTS = {"off": None, "none": None, "minimal": "low", "low": "low", "medium": "medium", "high": "xhigh",
+           "xhigh": "xhigh", "max": "xhigh"}
 TEMPLATE_KWARGS = {"enable_thinking", "preserve_thinking", "reasoning_effort"}
 
 def thinking_controls(body, default):
@@ -185,7 +269,7 @@ def thinking_controls(body, default):
     thinking.
 
     An explicit enable_thinking (top level or chat_template_kwargs) wins. Otherwise a reasoning_effort turns
-    thinking on, or off for "none". Otherwise the server default applies. The effort word is the client's word, None
+    thinking on, or off for "none"/"off". Otherwise the server default applies. The effort word is the client's word, None
     without one; two words of one level (high and max) agree, and the later word of EFFORTS applies.
     """
     kwargs = body.get("chat_template_kwargs", {})
@@ -198,7 +282,7 @@ def thinking_controls(body, default):
         raise ApiError("enable_thinking and chat_template_kwargs.enable_thinking disagree.", "enable_thinking")
     efforts = [source["reasoning_effort"] for source in (body, kwargs) if source.get("reasoning_effort") is not None]
     if any(not isinstance(effort, str) or effort not in EFFORTS for effort in efforts):
-        raise ApiError("reasoning_effort must be none, minimal, low, medium, high, xhigh, or max.", "reasoning_effort")
+        raise ApiError("reasoning_effort must be off, none, minimal, low, medium, high, xhigh, or max.", "reasoning_effort")
     levels = {EFFORTS[effort] for effort in efforts}
     if len(levels) > 1:
         raise ApiError("reasoning_effort and chat_template_kwargs.reasoning_effort disagree.", "reasoning_effort")
@@ -260,7 +344,7 @@ REQUEST_FIELDS = frozenset({"model", "messages", "prompt", "max_tokens", "max_co
                             "chat_template_kwargs", *BUDGET_FIELDS, "return_token_ids", "logprobs", "top_logprobs",
                             "top_k", "top_p", "min_p", "seed", "draft_q", "draft_head", "mtp_prefix", "draft_adapt",
                             "cache_control", "tools", "tool_choice", "parallel_tool_calls", "stop", "crucible_metrics",
-                            "response_format", *PENALTY_FIELDS, ablation.REQUEST_FIELD})
+                            "response_format", "output_sampling", *PENALTY_FIELDS, ablation.REQUEST_FIELD})
 
 def validate_request(body, kind, model, default_thinking=False, vision=None, vocab=VOCAB,
                      default_mtp_prefix=MTP_WINDOW, defaults=DEFAULTS, ablated_names=None, ablate_available=False,
@@ -297,6 +381,16 @@ def validate_request(body, kind, model, default_thinking=False, vision=None, voc
         ablate = ablate or ablated
     if ablate and not ablate_available:
         raise ApiError(ablation.NO_REQUEST_MODE, "model")
+    # The sampling defaults follow the request's thinking mode (ServerDefaults.non_thinking, the Qwen4 vendor values).
+    thinking, effort, preserve, effort_word = thinking_controls(body, default_thinking)
+    output_preset = defaults.output_sampling_preset
+    defaults = defaults.for_mode(thinking)
+    supplied_sampling = frozenset(
+        name for name in SAMPLING_DEFAULT_FIELDS
+        if (body.get(name) is not None if name == "presence_penalty" else name in body)
+    )
+    if body.get("presence_penalty") is None and not asks_scores(body):  # a scoring request keeps the raw values
+        penalties["presence_penalty"] = defaults.presence_penalty
     # A scoring request needs temperature 0 (scoring_count), so a server default never applies to it.
     temperature = number(body.get("temperature", 0 if asks_scores(body) else defaults.temperature), "temperature", 0, 2)
     # A default above the vocabulary filters nothing, so it is capped instead of failing every request.
@@ -315,7 +409,10 @@ def validate_request(body, kind, model, default_thinking=False, vision=None, voc
     count_field = "max_completion_tokens" if "max_completion_tokens" in body else "max_tokens"
     fill = count_field not in body and defaults.max_tokens == MAX_ALL
     count = integer(MAX_COUNT if fill else body.get(count_field, defaults.max_tokens), count_field, 1, MAX_COUNT)
-    spec = integer(body.get("spec", 7), "spec", 0, 7)
+    spec = body.get("spec", defaults.spec)
+    if defaults.max_spec == 0 and type(spec) is int and spec > 0:
+        raise ApiError("spec: this model has no draft head. Send spec 0 or no spec.", "spec")
+    spec = integer(spec, "spec", 0, defaults.max_spec)
     draft_q = number(body.get("draft_q", 0.3), "draft_q", 0, 1)
     draft_head = body.get("draft_head", "64k")
     if draft_head not in ("full", "64k"):
@@ -325,7 +422,6 @@ def validate_request(body, kind, model, default_thinking=False, vision=None, voc
     if draft_adapt == 1 and draft_head != "64k":
         raise ApiError("draft_adapt 1 requires the 64k head.", "draft_adapt")
     stream = boolean(body.get("stream", False), "stream")
-    thinking, effort, preserve, effort_word = thinking_controls(body, default_thinking)
     budget = thinking_budget(body)
     token_ids = boolean(body.get("return_token_ids", False), "return_token_ids")
     options = body.get("stream_options", {})
@@ -360,6 +456,25 @@ def validate_request(body, kind, model, default_thinking=False, vision=None, voc
         if (body.get("response_format") or {}).get("type", "text") != "text":
             raise ApiError("This engine has no structured output.", format_field, code="constraint_unsupported")
         constraint = None
+    if kind != "chat" and body.get("output_sampling") is not None:
+        raise ApiError("output_sampling is supported by chat completions only.", "output_sampling")
+    base_sampling = dict(temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p, **penalties)
+    output_sampling = validate_output_sampling(body.get("output_sampling"), base_sampling, vocab)
+    supplied_output_sampling = output_sampling is not None
+    client_set_sampling = any(
+        (body.get(name) is not None if name in PENALTY_FIELDS else name in body)
+        for name in OUTPUT_SAMPLING_FIELDS
+    )
+    if (output_sampling is None and not client_set_sampling and kind == "chat" and thinking and
+            output_preset == "vendor-non-thinking"):
+        from .qwen4_format import VENDOR_NON_THINKING
+        output_sampling = OutputSampling(
+            temperature=VENDOR_NON_THINKING["temperature"],
+            top_k=min(VENDOR_NON_THINKING["top_k"], vocab),
+            top_p=VENDOR_NON_THINKING["top_p"],
+            min_p=VENDOR_NON_THINKING["min_p"],
+            presence_penalty=VENDOR_NON_THINKING["presence_penalty"],
+        )
     if constraint is not None and top:
         raise ApiError("logprobs is not supported with structured output.", "logprobs")
     return Request(kind, requested, count, spec, stream, usage, thinking, effort, token_ids, prompt, messages,
@@ -369,4 +484,5 @@ def validate_request(body, kind, model, default_thinking=False, vision=None, voc
                    crucible_metrics=metrics, preserve_thinking=preserve, effort_word=effort_word,
                    thinking_budget=budget, images=tuple(images), top_logprobs=top, max_tokens_all=fill, ablate=ablate,
                    constraint=constraint, render_tools=rendered_tools(tools) if structured or not render_strict else None,
-                   **penalties)
+                   supplied_sampling=supplied_sampling, output_sampling=output_sampling,
+                   supplied_output_sampling=supplied_output_sampling, **penalties)

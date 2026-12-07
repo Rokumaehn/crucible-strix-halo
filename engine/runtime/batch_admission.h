@@ -15,6 +15,7 @@
 #include <sstream>
 #include <string>
 #include <stdexcept>
+#include "../model/flashnext/geometry.h"
 
 namespace crucible {
 class AdmissionRefused : public std::runtime_error {
@@ -126,7 +127,7 @@ inline std::string AdmissionReserveLine() {
 }
 
 // A --ctx that the refusal suggests moves in 128 positions: QsaCacheBytes pools 128 positions at a time and the slot
-// checkpoints copy pool blocks of 4096 floats (slot_checkpoint_io.h kPoolBlockFloats).
+// checkpoints copy pool blocks of 4096 elements (slot_checkpoint_io.h kPoolBlockElems).
 inline constexpr int kAdmissionContextGrain = 128;
 
 // "8,544,751,616": the exact bytes, grouped for reading.
@@ -245,7 +246,7 @@ inline constexpr uint64_t kFitCacheFloor = 2048ull << 20;
 inline constexpr uint64_t kFitMargin = 256ull << 20;
 // The native RoPE positions. A --ctx above it is a YaRN layout (the server sets the YaRN word from --ctx), so the fit
 // keeps --ctx above it: a lower --ctx would turn YaRN off without a word.
-inline constexpr int kFitPlainContext = 262144;
+inline constexpr int kFitPlainContext = kNativeCtx;
 
 enum class FitStep : uint8_t { kRequested, kCache, kStreams, kContext, kRefused };
 inline const char* FitStepName(FitStep step) {

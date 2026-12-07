@@ -10,6 +10,7 @@
 #include "../runtime/draft_vocab.h"
 #include "../gfx1151/runtime_memory_policy.h"
 #include "../runtime/draft_accept.h"
+#include "../runtime/dflash_lookup_greedy.h"
 #include "../runtime/gen_options.h"
 #include "version.h"
 
@@ -49,6 +50,7 @@ bool ParseGenOptions(int argc, char** argv, int first, GenOptions& o) {
     else if (k == "--chunk") { o.chunk = std::stoi(v); o.chunk_set = true; }
     else if (k == "--spec") o.spec = std::stoi(v);
     else if (k == "--draft-head") { o.draft_head = v; ++o.selection_options; }
+    else if (k == "--dflash") o.dflash = v;
     else if (k == "--draft-blocks") {
       if (v.empty()) return false;
       o.draft_blocks = v; ++o.selection_options;
@@ -98,6 +100,17 @@ int CheckGenOptions(const GenOptions& o, std::vector<int>& blocks) {
   if (const std::string error = o.sampling.Error(kVocab); !error.empty()) {
     std::fprintf(stderr, "invalid sampling: %s\n", error.c_str());
     return 2;
+  }
+  if (!o.dflash.empty()) {
+#if !defined(__HIPCC__) || !defined(QWEN4_MODEL_TARGET)
+    std::fprintf(stderr, "--dflash is only supported on Qwen4 GPU builds\n");
+    return 2;
+#else
+    if (o.spec <= 0) {
+      std::fprintf(stderr, "--dflash requires --spec > 0\n");
+      return 2;
+    }
+#endif
   }
   if (o.sampling.HostDraw() && o.overlap) {
     std::fprintf(stderr, "sampling does not support --draft-overlap; use --draft-overlap 0\n");
@@ -200,6 +213,18 @@ inline GenResult RunSampledGen(Engine& eng, const GenOptions& o, const std::vect
   options.stop_ids = o.stop_ids; options.dump = o.dump;
   options.conversation = o.conversation;
   options.target_trace = o.sampling_trace;
+#if defined(__HIPCC__) && defined(QWEN4_MODEL_TARGET)
+  if (eng.HasDFlash2()) {
+    const bool full_head = (o.draft_head == "full");
+    options.dflash_draft = [&eng, full_head](int anchor, int cur_pos, int limit) {
+      const auto props = eng.DFlashDraft(anchor, cur_pos, full_head);
+      // Cut at the first negative id (NaN drafter row): zero drafts make Step run a plain verify step.
+      const int k = std::min(limit, crucible::qwen4::DFlashProposalCount(props.data(), int(props.size())));
+      return std::vector<int>(props.begin(), props.begin() + k);
+    };
+    options.dflash_commit = [&eng](int pos0, int count) { eng.DFlashCommit(pos0, count, 0); };
+  }
+#endif
   GenResult result;
   result.steps.Enable(o.steps);
   const auto copy = [](float* dst, const float* src, size_t count) {
@@ -230,6 +255,10 @@ GenResult RunGen(Engine& eng, const GenOptions& o, const std::vector<int>& block
 #endif
 #ifdef __HIPCC__
   if (!o.debug_schedule.empty()) return RunDebugSchedule(eng, o);
+#endif
+#if defined(__HIPCC__) && defined(QWEN4_MODEL_TARGET)
+  if (eng.HasDFlash2() && o.conversation)
+    throw std::invalid_argument("--dflash does not support conversation resume/save yet");
 #endif
   const std::vector<int> selected = ResolveDraftBlocks(o, blocks);
   // A penalized greedy request takes the host path too: its token comes from the penalized logits row.
@@ -264,7 +293,13 @@ GenResult RunGen(Engine& eng, const GenOptions& o, const std::vector<int>& block
   const auto copy = [](float* dst, const float* src, size_t count) {
     HIP_OK(hipMemcpyAsync(dst, src, count * sizeof(float), hipMemcpyDeviceToDevice, 0));
   };
-  const std::vector<int> last = RunPrompt(eng, std::span<const int>(ids), chunk, spec > 0, o.dump,
+  const std::vector<int> last = RunPrompt(eng, std::span<const int>(ids), chunk,
+#if defined(__HIPCC__) && defined(QWEN4_MODEL_TARGET)
+      spec > 0 && !eng.HasDFlash2(),
+#else
+      spec > 0,
+#endif
+      o.dump,
       stk, carry, mpos, copy,
       [&](float* s, const int* tokens, int count, int pos) { eng.Mtp(s, tokens, count, pos, o.last_head == 0); },
       [&](int row) { if (next_logits) copy(next_logits, eng.logits() + size_t(row) * kVocab, kVocab); },
@@ -314,6 +349,15 @@ GenResult RunGen(Engine& eng, const GenOptions& o, const std::vector<int>& block
       PublishGen(o, res, gen.size() - 1);
     }
     forwards = long(gen.size()) - 1;
+#if defined(__HIPCC__) && defined(QWEN4_MODEL_TARGET)
+  } else if (eng.HasDFlash2()) {
+    crucible::RunGreedyDFlashLookupLoop(eng, o, res, st, history, ctx, spec, lookup,
+                                        crucible::qwen4::kDFlashProposals, crucible::qwen4::kDFlashBlock,
+                                        forwards, accepted,
+                                        [](const GenOptions& oo, GenResult& rr, size_t first) {
+                                          return PublishGen(oo, rr, first);
+                                        });
+#endif
   } else {
     // Pending trunk stacks pair with the exact tokens that follow them.
     if (resume.length != ids.size() || resume.pending_tokens.empty())
@@ -597,6 +641,9 @@ int ENGINE_CLI_ENTRY(int argc, char** argv) {
   }
   if (const int rc = CheckGenOptions(o, blocks)) return rc;
   Engine eng(argv[2], o.ctx, o.prefill_rows);
+#if defined(__HIPCC__) && defined(QWEN4_MODEL_TARGET)
+  if (!o.dflash.empty()) eng.LoadDFlash2(o.dflash);
+#endif
   const GenResult r = RunGen(eng, o, blocks);
   FinishGen(eng, o, r);
   return 0;

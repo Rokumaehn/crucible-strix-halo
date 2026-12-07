@@ -18,7 +18,7 @@ from .backend import EngineBackend, LOOKUP_DEPTH, MAX_CONVERSATION_CACHE_MIB
 from .batch_scheduler import INTERLEAVE_MIN_ROWS
 from .hosts import ALLOWED_HOSTS_ENV, HostError, resolve_allowed_hosts
 from .http import Service, handler_for
-from .rope import ROPE_ENV, YARN_REPLY_RESERVE, context_error, implied_word, reserve_word, state_dir_error
+from .rope import ROPE_ENV, ROPE_NATIVE_POSITIONS, YARN_REPLY_RESERVE, context_error, implied_word, reserve_word, state_dir_error
 from .sd_notify import Notifier, Watchdog
 from .request_id import CLIENT_REQUEST_ID_HEADER_ENV, HeaderNameError, resolve_client_request_id_header
 from .think_budget import MIN_THINKING_DEFAULT
@@ -30,6 +30,13 @@ DRAFT_BLOCKS_FILE_MAX = 64 * 1024
 # serve --systemd: the engine may be silent this long before the watchdog stops the feed to systemd (--watchdog-stall-seconds).
 WATCHDOG_STALL_DEFAULT = 50
 EXIT_ENGINE_STOPPED = 3  # the engine stopped or failed: the unit's Restart=on-failure starts the server again
+# The defaults of a start with no flags: the values of ./crucible start (tools/crucible_cli/measured.py
+# SERVER_FLAGS; tests/test_service_config.py keeps the two in step). 262,144 is the native RoPE context of Flash-Next
+# (measured.PLAIN_CTX) and is below the 1M native context of Qwen4: the default never turns YaRN on. On a machine with
+# less free memory the batched engine's memory fit starts a smaller cache, then (with one slot) a lower --ctx.
+CTX_DEFAULT = 262144
+CONVERSATION_CACHE_MIB_DEFAULT = 9700   # the batched server only: --serial has no memory fit, and --dflash refuses a cache
+HOST_RESERVE_MIB_DEFAULT = 11264        # sent with the default cache only; an explicit cache keeps the engine's 8192
 
 
 class ThreadingHTTPServer(StdlibServer):
@@ -82,13 +89,15 @@ def listen_url(host, port):
 
 
 def conversation_cache_notice(conversation_cache_mib):
-    """One line for stderr when the conversation cache is off (the default of this server), else None. A client that sends
-    follow-up turns of a long conversation then prefills the whole conversation again on every turn. ./crucible start and the
-    Docker run line of docs/DOCKER.md use the value named here (tools/crucible_cli/measured.py; a test pins both)."""
+    """One line for stderr when the conversation cache is off (--conversation-cache-mib 0, or --serial, where the default
+    is 0), else None. A client that sends follow-up turns of a long conversation then prefills the whole conversation again
+    on every turn. The batched server, ./crucible start and the Docker run line of docs/DOCKER.md use the value named here
+    (tools/crucible_cli/measured.py; a test pins both)."""
     if conversation_cache_mib:
         return None
-    return ("NOTICE: the conversation cache is off (--conversation-cache-mib 0, the default): every follow-up turn prefills "
-            "the whole conversation again. Add --conversation-cache-mib 9700 --host-reserve-mib 11264, as ./crucible start does.")
+    return ("NOTICE: the conversation cache is off (--conversation-cache-mib 0): every follow-up turn prefills the whole "
+            f"conversation again. Use --conversation-cache-mib {CONVERSATION_CACHE_MIB_DEFAULT} --host-reserve-mib "
+            f"{HOST_RESERVE_MIB_DEFAULT}, the default of the batched server and ./crucible start.")
 
 
 def ngram_notice(environ):
@@ -100,6 +109,27 @@ def ngram_notice(environ):
             "Set CRUCIBLE_PLE_HOST=1 before you start the server to keep the table on the host.")
 
 
+def hy4_start(args, parser):
+    """The family switch at start (config.json model_type: hy4_format.is_hy4, qwen4_format.is_qwen4). A Flash-Next
+    checkpoint gets build/engine/crucible. A Qwen4-35B-A3B checkpoint gets build/engine/crucible-qwen4 with default
+    model name qwen4-35b-a3b and 1M native context. This release has no engine for a Hy4-flash checkpoint."""
+    from . import hy4_format, qwen4_format
+    build = Path(__file__).resolve().parents[1] / "build/engine"
+    args.native_positions = ROPE_NATIVE_POSITIONS
+    args.qwen4 = False
+    if hy4_format.is_hy4(args.checkpoint):
+        parser.error(f"{args.checkpoint} is a Hy4-flash checkpoint: this release has no engine for it")
+    if qwen4_format.is_qwen4(args.checkpoint):
+        if args.engine is None: args.engine = build / qwen4_format.ENGINE_NAME
+        if not args.model_name: args.model_name = qwen4_format.MODEL_NAME
+        args.native_positions = qwen4_format.MAX_POSITION_EMBEDDINGS
+        args.qwen4 = True
+        return
+    if args.dflash is not None:
+        parser.error("--dflash is only supported for Qwen4-35B-A3B checkpoints")
+    if args.engine is None: args.engine = build / "crucible"
+
+
 def main():
     parser = argparse.ArgumentParser(description="Temporary local Crucible server (default 127.0.0.1:8790)")
     parser.add_argument("checkpoint", type=Path)
@@ -107,8 +137,13 @@ def main():
     parser.add_argument("--no-update-check", action="store_true",
                         help="Do not ask GitHub for a newer release at start. CRUCIBLE_NO_UPDATE_CHECK=1 does the same. "
                              "The check is a notice only: it never updates anything.")
-    parser.add_argument("--engine", type=Path, default=Path(__file__).resolve().parents[1] / "build/engine/crucible")
-    parser.add_argument("--ctx", type=int, default=32768)
+    # Default: build/engine/crucible.
+    parser.add_argument("--engine", type=Path, default=None)
+    parser.add_argument("--ctx", type=int, default=None,
+                        help=f"Context tokens of each slot (default {CTX_DEFAULT}, the highest context without YaRN). "
+                             "Above the native RoPE context (262144 for "
+                             "Flash-Next, 1048576 for Qwen4), YaRN is on. When the layout "
+                             "does not fit the free memory, the memory fit (--fit) can start a lower --ctx.")
     parser.add_argument("--model-id", default="crucible")
     # A second public model name (for example qwen3.8-flash-next). Its -abliterated form also selects the ablated mode:
     # clients that know the model by that name select the mode that way.
@@ -135,15 +170,17 @@ def main():
     parser.add_argument("--serial", action="store_true",
                         help="Serve with the serial worker: one request at a time, in a FIFO queue. It accepts draft_head "
                              "full, draft_adapt 1 and draft_q 0. Not with --streams.")
-    parser.add_argument("--conversation-cache-mib", type=int, default=0, metavar="MiB",
-                        help="Host memory for the saved states of conversations (default 0: off, and every follow-up "
-                             "turn prefills the whole conversation again). ./crucible start uses 9700 with "
-                             "--host-reserve-mib 11264.")
+    parser.add_argument("--conversation-cache-mib", type=int, default=None, metavar="MiB",
+                        help=f"Host memory for the saved states of conversations (default {CONVERSATION_CACHE_MIB_DEFAULT} "
+                             f"with --host-reserve-mib {HOST_RESERVE_MIB_DEFAULT}, as ./crucible start; 0 with --serial). "
+                             "0 turns it off: every follow-up turn then prefills the "
+                             "whole conversation again. The memory fit can start a smaller cache.")
     parser.add_argument("--prefill", type=int, default=None)
     parser.add_argument("--host-reserve-mib", type=int, default=None, metavar="1024..131072",
                         help="Free host memory (MemAvailable less free CMA pages (CmaFree)) that each conversation "
-                             "cache save keeps (default 8192, the engine's). On a unified-memory host the GPU uses the "
-                             "same memory.")
+                             f"cache save keeps (default {HOST_RESERVE_MIB_DEFAULT} with the default cache; 8192, the "
+                             "engine's, with an explicit --conversation-cache-mib). On a unified-memory host the GPU "
+                             "uses the same memory.")
     parser.add_argument("--admission-reserve-mib", type=int, default=None, metavar="1024..1048576",
                         help="Free memory (the smaller of host MemAvailable less free CMA pages (CmaFree) and device "
                              "free) kept at each start (default 9216 MiB: 8 GiB OS, 512 MiB plans, 512 MiB host "
@@ -217,8 +254,9 @@ def main():
                              "neutral sampling values, docs/OPENAI_CLIENTS.md); every other unknown field is still "
                              "refused. off: strict mode, every unknown field is refused. Default on, or "
                              "CRUCIBLE_LENIENT_FIELDS (0 turns it off).")
-    parser.add_argument("--clamp-max-tokens", action="store_true",
-                        help="Lower max_tokens to the context room instead of rejecting the request.")
+    parser.add_argument("--clamp-max-tokens", action=argparse.BooleanOptionalAction, default=True,
+                        help="Lower max_tokens to the context room instead of rejecting the request (default on, as "
+                             "./crucible start). --no-clamp-max-tokens refuses such a request with HTTP 400.")
     parser.add_argument("--yarn-reply-reserve", type=int, default=None, metavar=f"1..{MAX_COUNT}",
                         help=f"YaRN servers only (--ctx above 262144 or CRUCIBLE_ROPE_MODE=auto:F): a request is plain "
                              f"when its prompt plus min(max_tokens, N) - 1 fits 262144 positions, else YaRN. The server "
@@ -233,9 +271,18 @@ def main():
                         help="Server default top_p for requests that send none (default 1, off).")
     parser.add_argument("--min-p", type=float, default=None, metavar="0..1",
                         help="Server default min_p for requests that send none (default 0, off).")
-    parser.add_argument("--default-max-tokens", default="128", metavar=f"1..{MAX_COUNT}|max",
+    parser.add_argument("--presence-penalty", type=float, default=None, metavar="-2..2",
+                        help="Server default presence_penalty for requests that send none (default 0, off; a Qwen4 "
+                             "non-thinking request gets 1.5, the vendor value). A scoring request keeps 0.")
+    parser.add_argument("--output-sampling-preset", choices=("none", "vendor-non-thinking"), default="none",
+                        help="Default output_sampling applied after </think> for thinking chat requests that send no "
+                             "output_sampling (default none: single-phase sampling; vendor-non-thinking: Qwen4 "
+                             "non-thinking values).")
+    # Default max, so a client that sends no count is not cut at 128 tokens. ./crucible start runs this server, so
+    # it gets the same default. The library default (api.ServerDefaults, 128) stays for direct callers of validate_request.
+    parser.add_argument("--default-max-tokens", default=MAX_ALL, metavar=f"1..{MAX_COUNT}|max",
                         help="Output tokens for a request that sends no max_tokens or max_completion_tokens (default "
-                             "128). max gives it all the context room after its prompt. A request count is not changed.")
+                             "max: all the context room after its prompt). A request count is not changed.")
     parser.add_argument("--max-body-mib", type=int, default=None, metavar="N",
                         help="Largest request body: 1..64 MiB, or 1..1024 MiB with --vision (default 256). The default "
                              "holds 16 bytes for each --ctx token, at least 1 MiB: 1 at 32768, 4 at 262144, 8 at 524288. "
@@ -299,14 +346,18 @@ def main():
                         help="Batch mode: the draft head's 128-token vocabulary blocks (sorted unique IDs, comma-"
                              "separated; default the built-in 64K head). It changes only the drafts, never an "
                              "output.")
+    parser.add_argument("--dflash", type=Path, default=None, metavar="DIR",
+                        help="Qwen4-35B-A3B serial mode (--serial): directory of a DFlash2 parallel drafter "
+                             "checkpoint. Lossless verification keeps exact target outputs.")
     parser.add_argument("--draft-stats", action="store_true",
                         help="Batch mode, default off (needs --draft-capture in counts mode): also write "
                              "counts of draft tokens by position, turn class and rejected target token to "
                              "DIR/draft-stats-DAY.json. Counts of single token IDs only; the engine merges each "
                              "request before it reports.")
-    parser.add_argument("--default-thinking", choices=("on", "off"), default="off",
-                        help="Thinking for chat requests that set no thinking field. The checkpoint template, "
-                             "other engines, and Halogen use on; off keeps older clients and benchmarks unchanged.")
+    parser.add_argument("--default-thinking", choices=("on", "off"), default=None,
+                        help="Thinking for chat requests that set no thinking field (default on for a Qwen4 checkpoint, "
+                             "effort high, as the Qwen card; off for the other models). The checkpoint template, other engines, "
+                             "and Halogen use on; off keeps older clients and benchmarks unchanged.")
     parser.add_argument("--systemd", action="store_true",
                         help="Run as a systemd Type=notify service (the unit that ./crucible service install writes sets "
                              "it): tell systemd when the engine is loaded and the port listens, feed the watchdog while "
@@ -315,6 +366,9 @@ def main():
                         help=f"With --systemd: stop feeding the systemd watchdog when the engine sent no line for this long "
                              f"(default {WATCHDOG_STALL_DEFAULT}). A hung engine is found within this time plus WatchdogSec.")
     args = parser.parse_args()
+    hy4_start(args, parser)
+    # Qwen4: thinking on by default (the Qwen card; template effort high, qwen4_format.template_effort).
+    default_thinking = (args.default_thinking or ("on" if args.qwen4 else "off")) == "on"
     # The three service names leave the environment here, so that no later child process inherits them.
     notifier = Notifier.from_environ(os.environ)
     if not args.systemd:
@@ -333,6 +387,16 @@ def main():
         parser.error("--serial runs one request at a time; do not use it with --streams")
     if not args.serial and args.streams is None:
         args.streams = 1  # the batched stack is the default; --streams 1 equals the old serial output.
+    # Public an earlier change: a start with no flags gets the context and cache of ./crucible start. A Hy4-flash checkpoint (hy4 is
+    # not None) keeps 32,768 and no cache. The cache default needs the memory fit of the batched server, so --serial keeps 0.
+    if args.ctx is None:
+        args.ctx = CTX_DEFAULT
+    if args.conversation_cache_mib is None:
+        args.conversation_cache_mib = 0
+        if not args.serial:
+            args.conversation_cache_mib = CONVERSATION_CACHE_MIB_DEFAULT
+            if args.host_reserve_mib is None:
+                args.host_reserve_mib = HOST_RESERVE_MIB_DEFAULT
     # These options exist only in the batched stack: None means "not given", so that --serial can refuse them.
     batch_only = {"--slot-resume": args.slot_resume, "--slot-checkpoints": args.slot_checkpoints,
                   "--packed-op": args.packed_op, "--prefill-interleave": args.prefill_interleave,
@@ -342,6 +406,8 @@ def main():
     for flag, value in batch_only.items():
         if args.serial and value is not None:
             parser.error(f"{flag} needs the batched stack; do not use it with --serial")
+    if args.serial and args.output_sampling_preset != "none":
+        parser.error("--output-sampling-preset needs the batched stack; do not use it with --serial")
     if args.packed_op is None: args.packed_op = "verify_step"
     if args.prefill_interleave is None: args.prefill_interleave = 10
     if args.interleave_min_rows is None: args.interleave_min_rows = INTERLEAVE_MIN_ROWS
@@ -349,12 +415,20 @@ def main():
     if room != "auto" and not (room.isdecimal() and int(room) <= 262144):
         parser.error("--thinking-answer-room must be auto or a token count in [0,262144]")
     try:
-        sampling = {name: getattr(args, name) for name in ("temperature", "top_k", "top_p", "min_p")
+        sampling = {name: getattr(args, name) for name in ("temperature", "top_k", "top_p", "min_p", "presence_penalty")
                     if getattr(args, name) is not None}
         count = args.default_max_tokens
         if count != MAX_ALL and not count.isdecimal():
             parser.error(f"--default-max-tokens must be a count in [1,{MAX_COUNT}] or {MAX_ALL}")
-        defaults = ServerDefaults.checked(**sampling, max_tokens=count if count == MAX_ALL else int(count))
+        count = count if count == MAX_ALL else int(count)
+        non_thinking = None
+        if getattr(args, "qwen4", False):
+            # Apply the Qwen model card defaults for the request's thinking mode, under any serve flags.
+            from .qwen4_format import VENDOR_NON_THINKING, VENDOR_THINKING
+            non_thinking = ServerDefaults.checked(**(VENDOR_NON_THINKING | sampling), max_tokens=count)
+            sampling = VENDOR_THINKING | sampling
+        defaults = ServerDefaults.checked(**sampling, max_tokens=count, non_thinking=non_thinking,
+                                          output_sampling_preset=args.output_sampling_preset)
     except ApiError as error:
         parser.error(f"{error} (server default)")
     if not 0 <= args.mtp_window <= MAX_MTP_WINDOW:
@@ -374,15 +448,24 @@ def main():
         # The engine reads at most 64 KiB (kDraftBlocksFileMax); the full 1940-block selection is about 10 KB.
         if not 0 < args.draft_blocks.stat().st_size <= DRAFT_BLOCKS_FILE_MAX:
             parser.error(f"--draft-blocks must be a file of 1 to {DRAFT_BLOCKS_FILE_MAX} bytes")
+    if args.dflash is not None:
+        args.dflash = args.dflash.expanduser()
+        if not args.serial:
+            parser.error("--dflash requires --serial (batched mode does not support DFlash2 yet)")
+        if args.conversation_cache_mib or args.session_replay:
+            parser.error("--dflash does not support --conversation-cache-mib or --session-replay yet")
+        if not args.dflash.is_dir():
+            parser.error("--dflash must be an existing directory")
     if not 0 <= args.min_thinking_tokens <= 262144:
         parser.error("--min-thinking-tokens must be in [0,262144]")
     if args.max_thinking_tokens is not None and not 1 <= args.max_thinking_tokens <= 262144:
         parser.error("--max-thinking-tokens must be in [1,262144]")
-    # Y2: above 262,144 the engine needs a YaRN word (server/rope.py); at or below it every request stays plain.
-    if error := context_error(args.ctx, os.environ):
+    # Y2: above native_positions the engine needs a YaRN word (server/rope.py); at or below it every request stays plain.
+    native_positions = getattr(args, "native_positions", ROPE_NATIVE_POSITIONS)
+    if error := context_error(args.ctx, os.environ, native_positions=native_positions):
         parser.error(error)
     rope_reserve = rope_word = None
-    if reserve_word(word := os.environ.get(ROPE_ENV) or implied_word(args.ctx, os.environ)):
+    if reserve_word(word := os.environ.get(ROPE_ENV) or implied_word(args.ctx, os.environ, native_positions=native_positions)):
         rope_reserve = YARN_REPLY_RESERVE if args.yarn_reply_reserve is None else args.yarn_reply_reserve
         rope_word = word
     if args.yarn_reply_reserve is not None and (rope_reserve is None or not 1 <= rope_reserve <= MAX_COUNT):
@@ -411,7 +494,7 @@ def main():
     if args.state_dir is not None:
         if args.serial or not args.session_replay:
             parser.error("--state-dir needs session replay (a conversation cache) and not --serial")
-        if error := state_dir_error(os.environ, args.ctx):
+        if error := state_dir_error(os.environ, args.ctx, native_positions=native_positions):
             parser.error(error)
         args.state_dir = args.state_dir.expanduser().absolute()
     if args.cache_idle_minutes is not None and (args.serial or not args.conversation_cache_mib or
@@ -453,7 +536,7 @@ def main():
         parser.error(f"--max-body-mib must be in [1,{body_high}]" + ("" if args.vision else " without --vision"))
     if args.max_body_mib is None:
         # the default body holds a text prompt that fills --ctx, so a 524,288-token YaRN server does not refuse
-        # a long prompt with 413 before it reaches the tokenizer. The default context (32768) keeps 1 MiB.
+        # a long prompt with 413 before it reaches the tokenizer. The default context (262144) keeps 4 MiB.
         args.max_body_mib = min(body_high, max(VISION_BODY_MIB if args.vision else 1, context_body_mib(args.ctx)))
     engine_options = ("--vision", "1") if args.vision else ()
     # Sent only when set, so the default engine command stays as before; the engine prints its reserve at startup.
@@ -463,6 +546,8 @@ def main():
         engine_options += ("--admission-reserve-mib", str(args.admission_reserve_mib))
     if args.draft_blocks is not None:
         engine_options += ("--draft-blocks", str(args.draft_blocks))
+    if args.dflash is not None:
+        engine_options += ("--dflash", str(args.dflash))
     try:
         allowed_hosts = resolve_allowed_hosts(args.allowed_host, os.environ)
     except HostError as error:
@@ -505,9 +590,9 @@ def main():
     metrics.LOG_ENGINE_TEXT = args.log_engine_errors
     # --ctx above 262,144 alone turns YaRN on (one binary, a start option). The engine reads the word;
     # at or below 262,144 the server sets nothing, so the engine starts as today.
-    if word := implied_word(args.ctx, os.environ):
+    if word := implied_word(args.ctx, os.environ, native_positions=native_positions):
         os.environ[ROPE_ENV] = word
-        print(f"rope: --ctx {args.ctx} starts the engine with {ROPE_ENV}={word} (plain at or below 262144 positions, "
+        print(f"rope: --ctx {args.ctx} starts the engine with {ROPE_ENV}={word} (plain at or below {native_positions} positions, "
               "YaRN above)", file=sys.stderr, flush=True)
     def stop(_signal, _frame):
         # REPORT C an earlier change: the first SIGTERM or SIGINT starts the stop; later ones are ignored, so a second Ctrl-C or kill
@@ -532,7 +617,8 @@ def main():
             return 2
         print(f"draft capture: {capture.mode} mode" + (", per-token draft stats on" if args.draft_stats else ""),
               file=sys.stderr, flush=True)
-    if notice := conversation_cache_notice(args.conversation_cache_mib):
+    # --dflash refuses a conversation cache: the notice would name a flag that it cannot use.
+    if args.dflash is None and (notice := conversation_cache_notice(args.conversation_cache_mib)):
         print(notice, file=sys.stderr, flush=True)
     if notice := ngram_notice(os.environ):
         print(notice, file=sys.stderr, flush=True)
@@ -566,10 +652,14 @@ def main():
             backend.draft_detail = args.draft_stats
             # A ping must fit well inside the stall time (the default 50 s gives the design's 10 s).
             if args.systemd: backend.ping_idle_seconds = min(10.0, args.watchdog_stall_seconds / 5)
+        if defaults.output_sampling_preset != "none" and not getattr(backend, "output_sampling_ready", False):
+            print("server error: --output-sampling-preset requires an engine with output_sampling support",
+                  file=sys.stderr, flush=True)
+            return 2
         server = bind_server(args.host, args.port, handler_for(
             Service(backend, tokenizer, args.model_id, model_name=args.model_name,
                     clamp_max_tokens=args.clamp_max_tokens,
-                    default_thinking=args.default_thinking == "on", max_body_mib=args.max_body_mib,
+                    default_thinking=default_thinking, max_body_mib=args.max_body_mib,
                     thinking_answer_room=None if room == "auto" else int(room),
                     max_thinking_tokens=args.max_thinking_tokens, min_thinking_tokens=args.min_thinking_tokens,
                     stream_tool_calls=args.stream_tool_calls == "on", end_of_turn_guard=args.end_of_turn_guard == "on",

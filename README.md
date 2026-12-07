@@ -1,7 +1,7 @@
 # Crucible
 
-An inference engine for one model on one machine: Qwen3.8-Flash-Next (EXL3) on AMD Strix Halo, a Ryzen AI Max+ 395
-with 128 GB. Its OpenAI-compatible server gives local coding agents 4 sessions of 262,144 tokens.
+An inference engine for EXL3 and FP8 models on AMD Strix Halo (Ryzen AI Max+ 395, 128 GB).
+It serves Qwen4-35B-A3B and Qwen3.8-Flash-Next with speculative decoding (exact on Flash-Next) and a memory and SSD conversation cache.
 
 <!-- results:start charts -->
 <p>
@@ -9,8 +9,22 @@ with 128 GB. Its OpenAI-compatible server gives local coding agents 4 sessions o
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/decode-by-context-dark.svg"><img src="docs/img/decode-by-context-light.svg" width="412" alt="Line chart: Decode by context length, in tokens per second: 4.05 bpw from 65.4 at 32K to 63.6 at 250K; 3.05 bpw from 77.4 at 32K to 71.0 at 250K. v0.40.0, Nov 27 to 28, 2026."></picture>
 </p>
 
-<sub>One request at a time, default configuration, balanced power profile, v0.40.0 (Nov 27 to 28, 2026).</sub>
+<sub>1 session, default configuration, balanced power profile, v0.40.0 (Nov 27 to 28, 2026). No new run for v0.42.12.</sub>
 <!-- results:end charts -->
+
+## Qwen4-35B-A3B
+
+EXL3 (`4.08`, `5.05 bpw`) and FP8 to 1M context with tools, reasoning effort, and vision.
+
+<p>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/qwen4-prefill-by-context-dark.svg"><img src="docs/img/qwen4-prefill-by-context-light.svg" width="412" alt="Line chart: Qwen4-35B-A3B: Prefill (whole-prompt avg), average over the whole prompt (median of the 3 workloads (prose, code, copy), 1 run each; performance profile, ROCm 7.2.4) in tokens per second: 5.05 bpw from 3,358 at 4K to 1,908 at 1M; FP8 from 1,385 at 4K to 1,059 at 1M. v0.42.6, Dec 4, 2026."></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/qwen4-decode-by-context-dark.svg"><img src="docs/img/qwen4-decode-by-context-light.svg" width="412" alt="Line chart: Qwen4-35B-A3B: Decode at depth, greedy decode speed at this context depth (5.05 bpw · K8 MTP + lookup, --spec 7 --lookup 7), in tokens per second: copy from 178.3 at 4K to 140.5 at 1M; code from 107.7 at 4K to 73.7 at 1M; prose from 69.4 at 4K to 55.6 at 1M. v0.42.6, Dec 4, 2026."></picture>
+</p>
+
+<sub>Radeon 8060S, ROCm 7.2.4, performance profile, greedy (T=0), `--spec 7 --lookup 7`, v0.42.6 (Dec 4, 2026).</sub>
+
+At 1M, `5.05 bpw` EXL3 (K8 MTP + lookup): 1,908 tok/s whole-prompt avg prefill, median of the 3 workloads (prose, code,
+copy), 1 run each; 140.5 tok/s copy decode. [Qwen4 guide](docs/QWEN4.md).
 
 ## Install
 
@@ -26,7 +40,7 @@ curl -fsSL https://raw.githubusercontent.com/jaedync/crucible-strix-halo/main/in
 
 <!-- results:start clone -->
 ```sh
-git clone --branch v0.40.0 https://github.com/jaedync/crucible-strix-halo.git
+git clone --branch v0.42.12 https://github.com/jaedync/crucible-strix-halo.git
 cd crucible-strix-halo
 ./crucible setup
 ```
@@ -45,15 +59,13 @@ Read more: [setup guide](docs/QUICKSTART.md) · [service](docs/QUICKSTART.md#run
 
 ## What you need
 
-- **Machine:** Ryzen AI Max+ 395 with Radeon 8060S (gfx1151) and 128 GB of memory, or 96 GB
-  (3.05 pack only). Other machines are not supported.
-- **System:** Linux with Python 3.12 or newer, tested on Arch Linux.
-- **ROCm:** the release engine is built with ROCm 7.2.4. It runs on ROCm 10.1 (recommended) and on 7.2.4.
-- **GPU memory:** two kernel parameters let the GPU use system memory. Setup applies them after you type
-  `yes`.
-- **Disk:** an SSD, about 110 GB for the model (125 GB for 4.18), and up to 200 GiB for the conversation cache.
+- **Machine:** Ryzen AI Max+ 395 (Radeon 8060S, gfx1151), 128 GB memory (96 GB for 3.05 or Qwen4).
+- **System:** Linux, Python 3.12+, tested on Arch Linux.
+- **ROCm:** built with ROCm 7.2.4; runs on ROCm 10.1 (recommended) and 7.2.4.
+- **GPU memory:** two kernel parameters expose system memory to the GPU. Setup asks `yes` first.
+- **Disk:** SSD with 31 to 125 GB per model and up to 200 GiB for the conversation cache.
 
-Read more: [step 1 and step 2 of the setup guide](docs/QUICKSTART.md#step-1-rocm-the-hip-compiler-and-gpu-access)
+[Setup steps 1 and 2](docs/QUICKSTART.md#step-1-rocm-the-hip-compiler-and-gpu-access)
 
 ## Configurations
 
@@ -77,7 +89,7 @@ tokens. A longer request uses YaRN. Measured in `long`:
 | Cold prompt: prefill | 1,752.9 tok/s | 1,495.5 tok/s |
 | Decode, code | 61.9 tok/s | 65.6 tok/s |
 
-<sub>v0.40.0, measured Nov 28, 2026: 1 run, balanced power profile.</sub>
+<sub>v0.40.0, measured Nov 28, 2026: 1 run, balanced power profile. No new run for v0.42.12.</sub>
 <!-- results:end long -->
 
 Read more: [long context](docs/LONG_CONTEXT.md)
@@ -89,7 +101,7 @@ Read more: [long context](docs/LONG_CONTEXT.md)
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/prefill-by-release-dark.svg"><img src="docs/img/prefill-by-release-light.svg" width="412" alt="Line chart: Cold prefill of a 32K prompt, by release, in tokens per second: 4.05 bpw from 1,741 at v0.30.0 to 1,972 at v0.40.0; 3.05 bpw from 1,843 at v0.30.0 to 1,982 at v0.40.0. Oct 31 to Nov 28, 2026."></picture>
 </p>
 
-<sub>Each release ran with the settings of its own time, balanced power profile.</sub>
+<sub>Each release ran with the settings of its own time, balanced power profile. No new run for v0.42.12.</sub>
 <!-- results:end releases -->
 
 <!-- results:start table -->
@@ -102,7 +114,7 @@ Read more: [long context](docs/LONG_CONTEXT.md)
 | Decode at 32K, 1 session, prose | 59.6 tok/s | 63.6 tok/s |
 | Decode, 4 sessions, total | 115.2 tok/s | 127.3 tok/s |
 
-<sub>v0.40.0, measured Nov 27, 2026: median of 6 texts (decode: mean, 3 runs a text), balanced power profile, default configuration.</sub>
+<sub>v0.40.0 (Nov 27, 2026): median of 6 texts (decode: mean, 3 runs a text), balanced. No new run for v0.42.12.</sub>
 <!-- results:end table -->
 
 The 4-session row uses warm prompts and the all-4 window. 4 sessions, one new 32K prompt: last first token after 17.4 s (was 79.5 s).
@@ -112,16 +124,16 @@ The 4-session row uses warm prompts and the all-4 window. 4 sessions, one new 32
 
 ## Features
 
-- Its own ROCm/HIP kernels in C++20.
-- Speculative decoding that is exact: the model checks every draft token, so only the speed changes.
-- A conversation cache in memory and on the SSD. A later turn pays only for its new tokens, also after a restart.
-- An OpenAI-compatible API with streaming, tool calls and image input, up to 8 sessions.
-- One tool, `./crucible`, for setup, checks, the service, updates with rollback, and removal.
-- [Kiln](https://github.com/jaedync/crucible-kiln), a dashboard and OpenAI-compatible gateway for Crucible.
+- Custom C++20 ROCm/HIP kernels for EXL3 and FP8.
+- Exact speculative decoding: the model checks every draft token (Flash-Next bit-exact; Qwen4 greedy 32/32, [limits](docs/QWEN4.md#batch-exactness)).
+- Tiered memory and SSD conversation cache for fast multi-turn resume after restarts.
+- OpenAI-compatible API with streaming, tool calls, reasoning effort, and vision, up to 8 sessions.
+- `./crucible` handles setup, checks, service, rollback updates, and removal.
+- [Kiln](https://github.com/jaedync/crucible-kiln), a dashboard and OpenAI-compatible gateway.
 
 ## Read more
 
-- [Architecture](docs/ARCHITECTURE.md), [server guide](server/README.md) and [all documents](docs/README.md).
+- [Qwen4-35B-A3B](docs/QWEN4.md), [Why Crucible](docs/WHY_CRUCIBLE.md), [Architecture](docs/ARCHITECTURE.md), [server guide](server/README.md) and [all documents](docs/README.md).
 - [Changelog](CHANGELOG.md): the changes and the known limits of each release.
 - [Security](SECURITY.md) and [remote access](docs/REMOTE_ACCESS.md). The server listens on `127.0.0.1` with no key
   and no TLS. A key is required for a public address, except in the Docker image.

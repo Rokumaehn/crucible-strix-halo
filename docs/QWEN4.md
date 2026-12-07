@@ -1,0 +1,337 @@
+# Qwen4-35B-A3B
+
+Crucible supports `Qwen/Qwen4-35B-A3B-FP8` (native FP8 E4M3FN 128x128 block-scaled routed MoE + BF16 dense +
+FP8/BF16 PLE) and Qwen4 EXL3 checkpoints (`ProCreations/Qwen4-35B-A3B-EXL3-5.05bpw` with K8 head/dense/shared/PLE
+and K5 routed, `heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq` 4.08 bpw EXL3 + 4-bit EXL3 PLE, and Turboderp `3.17 bpw` and
+`2.17 bpw` EXL3 checkpoints with trellis-quantized `embed_tokens`) on AMD Strix Halo
+(`gfx1151`). Support includes Qwen4 control-token chat encoding, reasoning effort (`off`, `low`, `medium`, `high`,
+`xhigh`), XML tool-call parsing, MTP speculative decoding with a GPU-quantized draft head, and optional DFlash2
+parallel block-diffusion drafting (`RadixArk/Qwen4-35B-A3B-Dflash2`).
+
+## Build the Qwen4 engine
+
+Build `build/engine/crucible-qwen4` from source with Make or CMake/Ninja:
+
+```sh
+make qwen4-engine
+```
+
+Or with CMake and Ninja (parallel multi-TU build):
+
+```sh
+cmake -S . -B build/qwen4 -G Ninja -DQWEN4_MODEL_TARGET=ON
+ninja -C build/qwen4 crucible_qwen4
+cp build/qwen4/bin/crucible-qwen4 build/engine/crucible-qwen4
+```
+
+`install.sh` and `./crucible update` install the prebuilt `build/engine/crucible-qwen4` binary alongside
+`build/engine/crucible` automatically (verified by SHA-256 against `SHA256SUMS` and the release manifest). You can
+also download `crucible-qwen4` directly from the `v0.42.12` GitHub release assets.
+
+## Download the weights and start the server
+
+For EXL3 5.05bpw (recommended quality and speed; no `mtp_fc_hidden` patch needed):
+
+```sh
+hf download ProCreations/Qwen4-35B-A3B-EXL3-5.05bpw --local-dir ~/models/Qwen4-35B-A3B-EXL3-5.05bpw
+CRUCIBLE_PLE_HOST=1 python3 -m server ~/models/Qwen4-35B-A3B-EXL3-5.05bpw --port 8790
+```
+
+For EXL3 4.08bpw:
+
+```sh
+hf download heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq --local-dir ~/models/Qwen4-35B-A3B-exl3-4.0bpw-hq
+python3 tools/fetch_qwen4_mtp_bf16.py ~/models/Qwen4-35B-A3B-exl3-4.0bpw-hq
+CRUCIBLE_PLE_HOST=1 python3 -m server ~/models/Qwen4-35B-A3B-exl3-4.0bpw-hq --port 8790
+```
+
+For native FP8:
+
+```sh
+hf download Qwen/Qwen4-35B-A3B-FP8 --local-dir ~/models/Qwen4-35B-A3B-FP8
+CRUCIBLE_PLE_HOST=1 python3 -m server ~/models/Qwen4-35B-A3B-FP8 --port 8790
+```
+
+To use optional DFlash2 parallel block-diffusion drafting in serial serve mode (greedy and lossless sampled):
+
+```sh
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/models/Qwen4-35B-A3B-Dflash2
+CRUCIBLE_PLE_HOST=1 python3 -m server ~/models/Qwen4-35B-A3B-EXL3-5.05bpw \
+  --serial --dflash ~/models/Qwen4-35B-A3B-Dflash2 --port 8790 --ctx 131072
+```
+
+`python3 -m server` detects Qwen4 from `config.json`, selects `build/engine/crucible-qwen4`, sets the default model ID
+to `qwen4-35b-a3b`, and prepends `.crucible/rocm-runtime/lib` automatically when a private ROCm runtime is installed.
+Without extra flags, it starts with `--ctx 262144` (native RoPE without YaRN; Qwen4 supports native RoPE up to 1M
+tokens), `--conversation-cache-mib 9700 --host-reserve-mib 11264` on the batched server (with automatic memory-fit
+fallback on smaller-memory hosts; `--serial` and `--dflash` keep the cache off and have no memory fit, so they do not
+lower `--ctx` automatically), and `--clamp-max-tokens` enabled (use `--no-clamp-max-tokens` to reject oversized
+`max_tokens` with HTTP 400). A request with no `max_tokens` gets all the context room after its prompt
+(`--default-max-tokens max`; give a number to cap it). Avoid `--ctx 1048576` unless you need full 1M context, as it
+allocates about 35 GB of KV cache per slot. Leave `CRUCIBLE_DRAFT_HEAD` unset so Qwen4 uses the fast adaptive `q2`
+draft head instead of the larger `exl3` draft head.
+
+`tools/fetch_qwen4_mtp_bf16.py` uses HTTP Range requests to fetch only the 8.4 MB BF16 `mtp.fc_hidden.weight` tensor
+from `Qwen/Qwen4-35B-A3B-FP8` into `mtp_fc_hidden_bf16.safetensors` (or extracts it offline with `--from-local DIR`).
+`heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq` quantizes `mtp.fc_hidden` to 5-bit EXL3, which lowers MTP acceptance; adding
+this 8.4 MB file restores 75% to 96% MTP acceptance and 120 to 149 tok/s greedy decode.
+
+### Batch exactness
+
+From `v0.42.9`, Qwen4 decode rows are independent of their batch peers across the three fixed paths (FP8 MoE down
+projection `WaveSumScaled`, BF16 `o_proj` quarter-accumulator merge for `R = 5..8`, and int8 hyper-connection read
+`LaunchHcQ8Rows` for `R <= 16`). Measured on the `v0.42.9` `crucible-qwen4` release binary:
+
+- **Kernel row-invariance test (`tests/qwen4_batch_rows_test.hip`, R = 1..16):** build and run with
+  `make gpu-tests && ./build/tests/qwen4_batch_rows_test` (expect `qwen4_batch_rows_test: PASS (0 failed)`). All 14 of
+  14 checks pass on the GPU with the `v0.42.9` release binary (the `v0.42.8` kernels fail 6).
+- **Batched server (greedy, 32 prompts, up to 256 tokens each):** 32 of 32 requests matched at 4 and 8 sessions against
+  1 session, with both `--spec 0` and default speculation, and default speculation matched `--spec 0` at 1 session
+  (32 of 32), on FP8, EXL3 `4.08 bpw`, and EXL3 `5.05 bpw`.
+- **Batch CLI (`gen --batch-list`, B = 1..8, 32 tokens):** 39 of 39 streams matched single-stream
+  `gen --chunk 8 --prefill 0` bit for bit across all 41 layer residual dumps and token IDs on FP8, EXL3 `5.05 bpw`, and
+  EXL3 `4.08 bpw`. Compare batch streams only with single runs that use the same prefill mode; plain `gen` uses
+  automatic GEMM prefill, whose bits differ by design.
+- **Single-request baseline against `v0.42.8`:**
+  - On EXL3 `4.08 bpw` and `5.05 bpw`, single-request output is unchanged at the default verify span (8 of 8 test
+    prompts in every mode including `--prefill 0`, and 10 of 10 short prompts of 5 to 16 tokens).
+  - On FP8, single-request `--spec 0` output with the default prefill is unchanged on the test prompts (8 of 8
+    bit-identical step logits and IDs; 32 of 32 server requests).
+  - On FP8, every pass of 2 to 16 rows now gives the one-row result, so output changes against `v0.42.8` where such
+    passes occur: default speculation (5 of 8 test prompts kept the same IDs; it now equals the `--spec 0` output, 32 of
+    32 server requests), `--prefill 0` and `gen --chunk` (3 of 8 kept the same IDs, 0 of 8 step logits), short prompts
+    of 5 to 16 tokens under default prefill (3 of 10 kept the same IDs; a long prompt with 5 to 8 tokens past a multiple
+    of 4096 gets new logits, while the measured 4,101-token prompt kept its IDs and a remainder of 12 tokens was
+    unchanged), and session tail restore.
+- **Additional measured modes (`v0.42.9` release binary):**
+  - Abliterated mode: EXL3 `5.05 bpw` with the Heretic sidecar (`2e7d929b...`), `gen --batch-list` B = 1..8: 39 of 39
+    streams exact across all 41 layer dumps.
+  - Sampled requests with a fixed seed and default speculation (`temperature 0.8`, `top_p 0.95`, 32 prompts): on FP8 and
+    EXL3 `4.08 bpw`, 4 sessions matched 1 session (32 of 32) and repeated 1-session runs matched (32 of 32).
+  - Long-context batching: EXL3 `5.05 bpw`, 4 streams with 16K prompts (`128` output tokens, `--spec 0`,
+    `--prefill 0 --chunk 8`): all 4 streams matched single-stream token IDs.
+- **Known limit (`CRUCIBLE_SPEC_SPAN=13`):** FP8 span 13 matched span 8 on 32 of 32 requests. EXL3 `4.08 bpw` span 13
+  matched span 8 on only 1 of 32 requests (at span 13, 4 sessions still matched 1 session). It was not bit-exact in
+  `v0.42.8` either; the remaining cause is under investigation.
+- **Speed ratios (balanced profile, median of 4 interleaved pairs, `v0.42.9 / v0.42.8`):** batch decode `B = 1 / 4 / 8`:
+  `1.000 / 1.000 / 0.996`; server at 1 session (default speculation): FP8 `0.995`, `4.08` `0.998`; server at 4 sessions
+  (default speculation): FP8 `0.972`, `4.08` `1.017`. The FP8 ratios compare different generated text at 1 and 4
+  sessions, because FP8 default-speculation output changed in this release (0 of 8 speed prompts equal). The `4.08 bpw`
+  4-session ratio also compares different text, because `v0.42.8` output at 4 sessions differed from single runs (7 of
+  8 prompts).
+
+- **v0.42.10 additions and gate results:**
+  - `tests/qwen4_batch_rows_test.hip` passes 16 of 16 checks (adds square `O = I = 2048` row invariance).
+  - Greedy batched server (32 prompts): 32 of 32 matched across `c1/c4/c8` (`--spec 0` and default) on `FP8`, `4.08`,
+    and `5.05` against `v0.42.9`, and 32 of 32 matched across `c1/c4` on Turboderp `3.17 bpw` and `2.17 bpw`.
+  - Full-vocab BF16 gold KL (`18` sequences, `5,132` rows): `4.08 bpw` (`KL 0.07071`, `91.08%` top-1), `5.05 bpw`
+    (`KL 0.04307`, `93.36%` top-1), and `FP8` (`KL 0.04459`, `93.47%` top-1) are unchanged against `v0.42.9`
+    (`dKL = +0.000000`, `dTop1 = +0.000 pp`). Turboderp `3.17 bpw` measured `KL 0.11429` (`88.37%` top-1) and `2.17 bpw`
+    measured `KL 0.27485` (`83.67%` top-1); `packed16` vs `--spec 0` matched `11,103/11,103` bit-exact
+    (`max_abs = 0.000e+00`) on `FP8` (and FP8 span 13), `3.17 bpw`, and `2.17 bpw`.
+  - Short-prompt and leftover-tail gate (`5, 6, 8, 12, 16` tokens, 2 each, plus `4101` and `4108` tokens; default prefill
+    and `--prefill 0`): 12 of 12 IDs and 12 of 12 step logits matched vs `v0.42.9` on `FP8`, `4.08`, and `5.05`, and vs
+    the pre-release Turboderp baseline on `3.17` and `2.17`.
+  - Speed ratios (balanced profile, ratio only, median of 5 interleaved ABAB pairs, `v0.42.10 / v0.42.9`): FP8+BF16 prefill
+    `1.242x / 1.449x / 1.455x` at `L = 512 / 2048 / 8192` (final prompt logit vector bit-exact, `max_abs = 0.000e+00`);
+    concurrent decode (`--spec 7`, `B = 1 / 2 / 4`): FP8 `0.998x / 1.034x / 1.179x`, `5.05 bpw` `1.034x / 1.025x / 1.063x`,
+    `4.08 bpw` `1.002x / 1.011x / 1.005x`.
+
+Use `tools/qwen4_batch_gate.py` (`Q4BATCH PASS`) to run the fail-closed Qwen4 batch exactness gate alongside
+`tools/gates.py` (which covers Flash-Next).
+
+## Default sampling and greedy vs sampled speed
+
+From `v0.42.5`, Qwen4 checkpoints run with thinking on by default (template effort `high`; use `--default-thinking off`
+to turn it off) and apply the Qwen4-35B-A3B model-card sampling defaults for any omitted request field:
+
+| Effective mode | `temperature` | `top_p` | `top_k` | `min_p` | `presence_penalty` |
+|---|---:|---:|---:|---:|---:|
+| Thinking (default) | `1.0` | `0.95` | `20` | `0.0` | `0.0` |
+| Non-thinking (`enable_thinking: false`) | `0.7` | `0.80` | `20` | `0.0` | `1.5` |
+
+Request fields override serve flags, and serve flags (`--temperature`, `--top-k`, `--top-p`, `--min-p`,
+`--presence-penalty`) override the model-card defaults. Scoring requests stay greedy with no penalty. A request with
+`max_tokens` below `1280` runs without thinking (`--min-thinking-tokens`) and applies the non-thinking sampling
+defaults to unset fields; a request that omits `max_tokens` receives all remaining context room (`--default-max-tokens
+max`) and keeps thinking on. For pure greedy decoding on Qwen4, send `temperature: 0` and `presence_penalty: 0` in
+non-thinking mode (or start the server with `--temperature 0 --presence-penalty 0`, or with `--top-k 0 --top-p 1`
+added for explicit neutral filters). Sending `temperature: 0` alone keeps `presence_penalty: 1.5` in non-thinking
+mode, which is deterministic but not pure greedy.
+
+Speculative drafting accepts fewer draft tokens under sampling than under greedy decoding. Default sampled Qwen4
+requests therefore decode more slowly than the greedy MTP speeds in the tables below. With the model-card sampling
+defaults, 4K decode was about 11% to 12% slower than greedy in thinking mode on both EXL3 packs (draft acceptance
+dropped from 74% to 67% on 4.08bpw with the BF16 sidecar and from 71% to 65% on 5.05bpw; one request per mode,
+balanced power profile, 1,536-token budget; each mode produced a different answer).
+
+## Reproducible long-context suite (4K to 1M, v0.42.6, greedy)
+
+Measured live on Radeon 8060S (128 GB, ROCm 7.2.4, performance power profile, Dec 4, 2026, `v0.42.6`,
+`CRUCIBLE_PLE_HOST=1`, greedy decoding at `temperature 0`, `--prefill 4096 --spec 7 --lookup 7 --n 256`, 1 run per
+cell, 255 decode tokens) using deterministic prompts from `tools/bench_prompts.py` (`prose`, `code`, and mid-context
+`copy` retrieval at 50% depth). Prefill rates are shown both as the **average over the whole prompt** (median of the
+3 workloads `prose`, `code`, and `copy`, 1 run each) and as the incremental **depth-segment rate** `(N1 - N0) / (T1 -
+T0)` derived from the runs at 2 tiers. Decode rates are measured **at this context depth**. In every `copy` run, all
+255 generated tokens (about half of the 524-token block, including both edits) matched the edited target block
+verbatim. The binary of the sweep is not recorded. The MTP code path is the same in v0.42.0 to v0.42.6. The DFlash2
+rows finished before the v0.42.3 NaN-row fix. That fix does not change the tokens of normal rows.
+
+The EXL3 `4.08 bpw` long-context sweep with the BF16 `mtp.fc_hidden` sidecar follows in a later release.
+
+<p>
+<picture><source media="(prefers-color-scheme: dark)" srcset="img/qwen4-prefill-by-context-dark.svg"><img src="img/qwen4-prefill-by-context-light.svg" width="412" alt="Line chart: Qwen4-35B-A3B: Prefill (whole-prompt avg), average over the whole prompt (median of 3 workloads: prose, code, copy; 1 run each; performance profile, ROCm 7.2.4) in tokens per second: 5.05 bpw from 3,358 at 4K to 1,908 at 1M; FP8 from 1,385 at 4K to 1,059 at 1M. v0.42.6, Dec 4, 2026."></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="img/qwen4-prefill-depth-by-context-dark.svg"><img src="img/qwen4-prefill-depth-by-context-light.svg" width="412" alt="Line chart: Qwen4-35B-A3B: Prefill at depth (segment), incremental depth-segment prefill rate (N1-N0)/(T1-T0) derived from the runs at 2 tiers, in tokens per second: 5.05 bpw from 3,358 at 4K to 1,605 at 1M; FP8 from 1,385 at 4K to 942 at 1M. v0.42.6, Dec 4, 2026."></picture>
+</p>
+
+<p>
+<picture><source media="(prefers-color-scheme: dark)" srcset="img/qwen4-decode-by-context-dark.svg"><img src="img/qwen4-decode-by-context-light.svg" width="412" alt="Line chart: Qwen4-35B-A3B: Decode at depth, greedy decode speed at this context depth (5.05 bpw · K8 MTP + lookup, --spec 7 --lookup 7), in tokens per second: copy from 178.3 at 4K to 140.5 at 1M; code from 107.7 at 4K to 73.7 at 1M; prose from 69.4 at 4K to 55.6 at 1M. v0.42.6, Dec 4, 2026."></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="img/qwen4-fp8-decode-by-context-dark.svg"><img src="img/qwen4-fp8-decode-by-context-light.svg" width="412" alt="Line chart: Qwen4-35B-A3B: Decode at depth, greedy decode speed at this context depth (FP8 · BF16 MTP + lookup, --spec 7 --lookup 7), in tokens per second: copy from 116.7 at 4K to 99.0 at 1M; code from 68.6 at 4K to 53.1 at 1M; prose from 55.3 at 4K to 40.9 at 1M. v0.42.6, Dec 4, 2026."></picture>
+</p>
+
+### EXL3 5.05 bpw (`ProCreations/Qwen4-35B-A3B-EXL3-5.05bpw`, K8 `mtp.fc_hidden` + prompt lookup, `--spec 7 --lookup 7`)
+
+| Context | Prompt tokens | Prefill avg over whole prompt (median, 3 workloads, 1 run each) | Prefill segment at depth `(N1-N0)/(T1-T0)`, derived from 2 tiers | `prose` decode at depth (greedy) | `code` decode at depth (greedy) | `copy` decode at depth (greedy) |
+|---|---:|---:|---:|---:|---:|---:|
+| 4K | 3,584 | 3,358 tok/s | 3,358 tok/s | 69.4 tok/s | 107.7 tok/s | **178.3 tok/s** |
+| 32K | 32,256 | **3,712 tok/s** | **3,761 tok/s** | 73.2 tok/s | 90.0 tok/s | **179.9 tok/s** |
+| 128K | 130,560 | 3,487 tok/s | 3,419 tok/s | 65.8 tok/s | 89.6 tok/s | 160.2 tok/s |
+| 256K | 261,632 | 2,986 tok/s | 2,612 tok/s | 58.8 tok/s | 99.2 tok/s | 178.4 tok/s |
+| 512K | 523,776 | 2,353 tok/s | 1,942 tok/s | 63.2 tok/s | 92.2 tok/s | 156.5 tok/s |
+| 1M | 1,048,064 | **1,908 tok/s** | **1,605 tok/s** | **55.6 tok/s** | **73.7 tok/s** | **140.5 tok/s** |
+
+### Official FP8 (`Qwen/Qwen4-35B-A3B-FP8`, BF16 `mtp.fc_hidden` + prompt lookup, `--spec 7 --lookup 7`)
+
+| Context | Prompt tokens | Prefill avg over whole prompt (median, 3 workloads, 1 run each) | Prefill segment at depth `(N1-N0)/(T1-T0)`, derived from 2 tiers | `prose` decode at depth (greedy) | `code` decode at depth (greedy) | `copy` decode at depth (greedy) |
+|---|---:|---:|---:|---:|---:|---:|
+| 4K | 3,584 | 1,385 tok/s | 1,385 tok/s | 55.3 tok/s | 68.6 tok/s | 116.7 tok/s |
+| 32K | 32,256 | **1,521 tok/s** | **1,540 tok/s** | 52.3 tok/s | 64.4 tok/s | 116.8 tok/s |
+| 128K | 130,560 | 1,482 tok/s | 1,470 tok/s | 51.6 tok/s | 66.9 tok/s | 110.9 tok/s |
+| 256K | 261,632 | 1,347 tok/s | 1,235 tok/s | 48.4 tok/s | 60.1 tok/s | 109.1 tok/s |
+| 512K | 523,776 | 1,208 tok/s | 1,096 tok/s | 46.5 tok/s | 57.8 tok/s | 106.9 tok/s |
+| 1M | 1,048,064 | **1,059 tok/s** | **942 tok/s** | 40.9 tok/s | 53.1 tok/s | **99.0 tok/s** |
+
+### MTP + lookup (`--spec 7 --lookup 7`) vs DFlash2 (`RadixArk/Qwen4-35B-A3B-Dflash2`, `--dflash --spec 7 --lookup 0`, greedy)
+
+On these greedy workloads on `5.05 bpw` (K8 `mtp.fc_hidden`) and `FP8` (BF16 `mtp.fc_hidden`), `MTP + lookup` was
+faster than `DFlash2` (`--dflash --spec 7`, which verifies up to 8 rows per step with prompt lookup off, `--lookup 0`;
+the DFlash2 runs also used `--ctx` equal to each tier rather than `262,144`).
+
+| Checkpoint | Context | `prose` decode at depth (MTP / DFlash2) | `code` decode at depth (MTP / DFlash2) | `copy` decode at depth (MTP / DFlash2) |
+|---|---|---:|---:|---:|
+| `5.05 bpw` | 4K | **69.4** / 41.4 tok/s | **107.7** / 64.6 tok/s | **178.3** / 72.5 tok/s |
+| `5.05 bpw` | 32K | **73.2** / 42.5 tok/s | **90.0** / 72.7 tok/s | **179.9** / 68.9 tok/s |
+| `5.05 bpw` | 128K | **65.8** / 37.7 tok/s | **89.6** / 77.8 tok/s | **160.2** / 68.3 tok/s |
+| `FP8` | 4K | **55.3** / 26.8 tok/s | **68.6** / 41.6 tok/s | **116.7** / 43.0 tok/s |
+| `FP8` | 32K | **52.3** / 24.5 tok/s | **64.4** / 50.2 tok/s | **116.8** / 48.3 tok/s |
+| `FP8` | 128K | **51.6** / 27.5 tok/s | **66.9** / 47.3 tok/s | **110.9** / 46.4 tok/s |
+
+Reproduce the Qwen4 suite:
+
+```sh
+python3 tools/bench_prompts.py --suite-dir /tmp/qwen4-bench --tiers 4k,32k,128k,256k,512k,1m \
+  --reserve 512 --checkpoint ~/models/Qwen4-35B-A3B-EXL3-5.05bpw
+CRUCIBLE_PLE_HOST=1 build/engine/crucible-qwen4 gen ~/models/Qwen4-35B-A3B-EXL3-5.05bpw \
+  --ids-file /tmp/qwen4-bench/copy_1m.ids --ctx 1048576 --prefill 4096 --spec 7 --lookup 7 --n 256
+```
+
+To test `DFlash2` instead of native MTP, pass `--dflash ~/models/Qwen4-35B-A3B-Dflash2 --spec 7` to `crucible-qwen4 gen`.
+
+## Quality against BF16
+
+Measured on Dec 4, 2026 against the BF16 gold reference (`Qwen/Qwen4-35B-A3B`, revision
+`849378c8db0d4537b7c6731738147378729d8920`). All Crucible rows are release-binary numbers (the measuring build gave
+bit-equal logits to the `v0.42.5` release `crucible-qwen4` binary on FP8, EXL3 `5.05 bpw`, and EXL3 `4.08 bpw`, and the
+engine code did not change in `v0.42.6` or `v0.42.7`). Lower KL is closer to BF16.
+
+| Candidate vs BF16 (mean KL [95% CI] / top-1) | short (14 seq, 4,059 rows) | 4K (2 seq, 537 rows) | 32K (2 seq, 536 rows) | all (18 seq, 5,132 rows) |
+|---|---|---|---|---|
+| Noise floor: BF16 weights, attention kernel order change only (short/4K: eager vs sdpa; 32K: sdpa vs eager, both in 1,024-row query blocks) | 0.0256 [0.0211, 0.0304] / 94.60% | 0.0382 [0.0231, 0.0558] / 94.41% | 0.0390 [0.0241, 0.0551] / 93.10% | n/a |
+| Crucible FP8 (`Qwen/Qwen4-35B-A3B-FP8`) | 0.0376 [0.0307, 0.0457] / 93.94% | 0.0776 [0.0399, 0.1251] / 92.36% | 0.0645 [0.0385, 0.0960] / 91.04% | 0.0446 [0.0363, 0.0535] / 93.47% [92.56, 94.41] |
+| Crucible EXL3 5.05 (`ProCreations/Qwen4-35B-A3B-EXL3-5.05bpw`) | 0.0370 [0.0305, 0.0443] / 93.69% | 0.0721 [0.0396, 0.1089] / 92.55% | 0.0598 [0.0393, 0.0843] / 91.60% | 0.0431 [0.0359, 0.0509] / 93.36% [92.46, 94.29] |
+| Crucible EXL3 4.08 (`heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq`) | 0.0625 [0.0526, 0.0731] / 91.55% | 0.1022 [0.0622, 0.1474] / 89.20% | 0.1015 [0.0538, 0.1594] / 89.37% | 0.0707 [0.0592, 0.0823] / 91.08% [89.90, 92.31] |
+| HF FP8, dequantized (quantization only) | 0.0333 [0.0278, 0.0393] / 93.47% | 0.0701 [0.0381, 0.1037] / 92.92% | 0.0625 [0.0335, 0.1038] / 90.11% | 0.0402 [0.0329, 0.0477] / 93.06% [92.03, 94.06] |
+| Crucible FP8 vs HF FP8 (engine only) | 0.0304 [0.0248, 0.0368] / 94.41% | 0.0571 [0.0317, 0.0854] / 91.99% | 0.0566 [0.0327, 0.0831] / 90.86% | 0.0360 [0.0296, 0.0428] / 93.78% [92.80, 94.74] |
+
+The 95% intervals come from a cluster bootstrap over 32-row blocks inside each text (2,000 resamples), so they do not
+include the variation between texts; a bootstrap over whole texts gives wider intervals (for example, Crucible FP8 all
+rows: 0.030 to 0.061).
+
+Method and scope:
+
+- **Scoring:** Teacher-forced next-token scoring over the full vocabulary. All Crucible rows ran at `--spec 0` through
+  the single-row decode path with forced token IDs. `KL(BF16 || X)` is computed in float64 from centered FP16 logits
+  (FP16 storage changes per-row KL by up to `7.8e-5` and the means by less than `1e-5`); top-1 agreement compares FP32
+  argmax token IDs.
+- **BF16 reference:** Hugging Face `transformers` (`5.26.0`, PyTorch `2.10` ROCm) with one-layer-at-a-time streaming
+  (SDPA for short and 4K, 1,024-row query-block eager attention for 32K, FP32 `lm_head` matmul).
+- **Tier sample size:** The 4K and 32K tiers have only 2 sequences each (1 prose and 1 code, about 17 blocks per tier),
+  so their CIs are wide.
+- **Eval text:** 18 sequences (`5,132` scored rows) across 5 categories: chat with thinking (3 short, 977 rows),
+  Chinese (3 short, 650 rows), and tool calls (3 short, 934 rows) written for this test with a language model (not by
+  the scored models), plus public-domain prose (2 short, 1 at 4K, 1 at 32K) and Python standard-library code (3 short,
+  1 at 4K, 1 at 32K).
+- **EXL3 4.08 drafter:** EXL3 `4.08 bpw` ran without the BF16 `mtp.fc_hidden` sidecar; at `--spec 0` the MTP head does
+  not run. Against Crucible FP8 instead of BF16 across all 5,132 rows, EXL3 `4.08 bpw` gives mean KL
+  `0.0613 [0.0519, 0.0714]` (`92.15%` top-1) and EXL3 `5.05 bpw` gives `0.0426 [0.0348, 0.0508]` (`93.30%` top-1).
+- **Near-ties:** Most top-1 mismatches are close calls. On short + 4K (`4,596` rows), when the BF16 top-1 minus top-2
+  log-prob gap is `0.5` or more, Crucible FP8 top-1 agreement is `98.23%` (`99.27%` at gap `1.0` or more).
+
+Across the 40 MoE layers (short + 4K, 4,596 rows), the top-8 expert set differs in 38.1% of row-layers for HF FP8 vs
+BF16 (mean overlap 7.50 of 8) and in 31.6% for the BF16 attention kernel-order floor (7.59 of 8). Both rates rise with
+layer depth (reaching 57.3% at layer 31 for HF FP8 and 53.3% at layer 36 for the floor). The number of flipped layers
+in a row does not predict the KL of that row (correlation -0.008 for HF FP8 and 0.003 for the floor), and router
+weights were not recorded. The BF16 kernel-order noise floor is 0.0256 to 0.0390 KL; read every row of the table
+against that floor.
+
+## Measured results (v0.41.5 to v0.42.0, greedy unless noted)
+
+Measured live on Radeon 8060S (128 GB, ROCm 7.2.4, `CRUCIBLE_PLE_HOST=1`). All decode speeds below are greedy
+decoding (`temperature=0`, no presence penalty) except the explicitly marked sampled DFlash2 row:
+
+### ProCreations/Qwen4-35B-A3B-EXL3-5.05bpw (K8 head/dense/shared/PLE, K5 routed, v0.42.0)
+
+| Metric | v0.42.0 |
+|---|---:|
+| 4K bulk prefill / 32K bulk prefill | **3,230 tok/s** / **3,755.6 tok/s** (8.73 s) |
+| 4K MTP decode / 32K MTP decode | **120.71 tok/s** (93.5% accept) / **111.14 tok/s** (93.3% accept) |
+| GSM8K MTP / coding MTP | **101.2 tok/s** / **92.7 to 94.6 tok/s** |
+| Sampled GSM8K with DFlash2 (`T=1.0`, `top_p=0.95`, `top_k=20`) | **84.11 tok/s** vs 56.10 tok/s serial (+50%, 128/128 bit-exact) |
+| Quality vs BF16 (5,132 rows) | See [Quality against BF16](#quality-against-bf16) (**0.0431** mean KL, **93.36%** top-1) |
+
+With `RadixArk/Qwen4-35B-A3B-Dflash2` on GSM8K (`--stop-ids 248046`), EXL3 5.05bpw + DFlash2 finishes end-to-end
+faster than MTP (1.536 s vs 1.621 s total, 40 vs 60 forwards, 2.70 drafts/fwd = 3.70 tokens/fwd) with 128/128
+bit-exact greedy and sampled parity.
+
+### Qwen/Qwen4-35B-A3B-FP8
+
+| Metric | Day-0 v0.41.1 | v0.41.2 | v0.41.5 | Gain vs v0.41.1 |
+|---|---:|---:|---:|---:|
+| Serial decode (`--spec 0`) | 24.03 tok/s | 31.22 tok/s | **37.0 to 38.3 tok/s** | **+54% to +59%** |
+| Coding/thinking MTP (`--spec 7`) | 35.31 tok/s | 49.06 tok/s | **68.78 tok/s** | **+95%** |
+| High-accept 4K MTP (`--spec 7`) | 46.06 tok/s | 65.47 tok/s | **87.19 tok/s** | **+89%** |
+
+With `--mtp-prefix 0`, high-accept 4K FP8 MTP reaches `99.34 tok/s`. On that 4K prompt, outputs matched greedy serial decoding.
+
+### heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq (EXL3 4.08bpw, K4 PLE)
+
+| Metric | v0.41.5 |
+|---|---:|
+| Serial decode (`--spec 0`) | **68.91 tok/s** |
+| Coding MTP (`--spec 7`, BF16 `mtp.fc_hidden`) | **120.40 tok/s** (75.0% accept) |
+| High-accept 4K MTP (`--mtp-prefix 256` / `0`) | **139.72 tok/s** / **149.02 tok/s** |
+| 4K bulk prefill | **3,421 to 3,424 tok/s** |
+| Quality vs BF16 (5,132 rows) | See [Quality against BF16](#quality-against-bf16) (**0.0707** mean KL, **91.08%** top-1) |
+
+### Cold long-context server runs (EXL3 4.08bpw, `python3 -m server --ctx 135168 --streams 1 --prefill 4096`)
+
+| Context length | Cold prefill time | Cold prefill speed | Decode speed (128 tok, MTP) |
+|---:|---:|---:|---:|
+| 32,692 tokens | 9.28 s | **3,523 tok/s** | **95.4 tok/s** |
+| 65,492 tokens | 18.55 s | **3,530 tok/s** | **90.0 tok/s** |
+| 130,929 tokens | 38.72 s | **3,382 tok/s** | **86.7 tok/s** |
+
+End-to-end HTTP serving with `--vision` (EXL3 K6 vision tower, two 64K sessions, 89.7 GB free device memory) reached
+140.5 tok/s non-streaming (TTFT 0.089 s) and 121.2 tok/s SSE streaming (TTFT 0.143 s).
+
+All Qwen4 kernels compile with zero scratch and zero register spills (`SCRATCH=0`, `VSPILL=0`, `SSPILL=0`).

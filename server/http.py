@@ -13,8 +13,9 @@ from http.server import BaseHTTPRequestHandler
 from os.path import basename
 from traceback import extract_tb
 from . import anthropic, lenient, messages_api, metrics, responses_api
-from . import ablation, tool_tail
-from .api import DEFAULTS, LEGACY_MODEL, MTP_WINDOW, PENALTY_FIELDS, STOP_IDS, ApiError, validate_request
+from . import ablation, qwen4_format, tool_tail
+from .api import (DEFAULTS, LEGACY_MODEL, MTP_WINDOW, PENALTY_FIELDS, SAMPLING_DEFAULT_FIELDS, STOP_IDS, ApiError,
+                  validate_request)
 from .hosts import REFUSED, host_allowed
 from .request_id import DEFAULT_CLIENT_REQUEST_ID_HEADER
 from .response import CompletionResponse
@@ -66,11 +67,18 @@ LOGGED_PATHS = ("/v1/chat/completions", "/v1/completions", "/v1/models", "/v1/cr
 ADAPTERS = {messages_api.PATH: messages_api, responses_api.PATH: responses_api}
 
 
-def continuation_request(request, room, prompt_ids):
+def continuation_request(request, room, prompt_ids, in_thinking=None):
     """The Request of a continuation job: `room` tokens. A penalized request also names the client's prompt length, so
     the engine counts the earlier output that the job prefills again as output."""
-    penalized = any(getattr(request, name) != neutral for name, neutral in PENALTY_FIELDS.items())
-    return replace(request, max_tokens=room, **(dict(penalty_prompt=len(prompt_ids)) if penalized else {}))
+    out = getattr(request, "output_sampling", None)
+    penalized = (any(getattr(request, name) != neutral for name, neutral in PENALTY_FIELDS.items()) or
+                 (out is not None and out.penalized()))
+    updates = dict(max_tokens=room)
+    if penalized:
+        updates["penalty_prompt"] = len(prompt_ids)
+    if out is not None and in_thinking is not None:
+        updates["in_thinking"] = in_thinking
+    return replace(request, **updates)
 # Fixed client texts for the protocol errors that BaseHTTPRequestHandler raises before a method handler runs.
 PROTOCOL_ERRORS = {400: "The request line or headers are malformed.", 414: "The request line is too long.",
                    431: "The request headers are too large or too many.",
@@ -318,7 +326,8 @@ class Service:
         room = self.backend.context - prompt_count + 1
         if request.max_tokens_all:
             # Y2: a prompt that fits the native positions stays plain (server/rope.py max_room).
-            room = max_room(self.backend.context, prompt_count)
+            native = qwen4_format.MAX_POSITION_EMBEDDINGS if getattr(self.tokenizer, "qwen4", False) else None
+            room = max_room(self.backend.context, prompt_count, **(dict(native_positions=native) if native else {}))
             # Room below 1 means the prompt overflows: 1 token lets the backend refuse it with the usual message.
             return replace(request, max_tokens=max(room, 1), max_tokens_all=False)
         return replace(request, max_tokens=room) if 1 <= room < request.max_tokens else request
@@ -358,7 +367,17 @@ class Service:
         ids, offsets = self.prompt_ids(request)
         fitted = self.fit(request, len(ids))
         if self.skips_thinking(fitted) and self.fits(ids, fitted):
-            off = replace(request, enable_thinking=False, thinking_skipped_by=SKIPPED_BY)
+            updates = dict(enable_thinking=False, thinking_skipped_by=SKIPPED_BY)
+            if request.output_sampling is not None and not request.supplied_output_sampling:
+                updates["output_sampling"] = None
+            if self.defaults.non_thinking is not None:
+                nt = self.defaults.non_thinking
+                vocab = getattr(getattr(self.backend, "model_info", None), "vocab", LEGACY_MODEL.vocab)
+                for name in SAMPLING_DEFAULT_FIELDS:
+                    if name not in request.supplied_sampling:
+                        value = getattr(nt, name)
+                        updates[name] = min(value, vocab) if name == "top_k" else value
+            off = replace(request, **updates)
             off_ids, off_offsets = self.prompt_ids(off)
             off_fitted = self.fit(off, len(off_ids))
             if self.fits(off_ids, off_fitted):
@@ -835,8 +854,9 @@ def handler_for(service):
                     event.get("finish_reason") != "length"):
                 return None
             continuation = prompt_ids + output.ids
-            self.jobs.append(service.backend.submit(continuation, continuation_request(request, room, prompt_ids),
-                                                    **options, **constraint_start(request, prompt_ids)))
+            self.jobs.append(service.backend.submit(
+                continuation, continuation_request(request, room, prompt_ids, in_thinking=False),
+                **options, **constraint_start(request, prompt_ids)))
             return continuation
 
         def end_stopped(self, cap, prompt_ids, output):
@@ -888,7 +908,7 @@ def handler_for(service):
             if output.stop_filter.stopped:
                 # A client stop string that the kept text matched ends the reply, as it does on the token path.
                 return "ended"
-            follow = continuation_request(request, room, prompt_ids)
+            follow = continuation_request(request, room, prompt_ids, in_thinking=output.think.thinking)
             # The cap counts the output of the whole reply; a job counts its own tokens.
             left = cap.tokens - len(output.ids) if cap and output.think.thinking else 0
             self.jobs.append(service.backend.submit(prompt_ids + output.ids, follow, **options,
@@ -958,7 +978,7 @@ def handler_for(service):
                 continuation = rendered if len(rendered) <= len(continuation) else continuation
             # The continuation must resume from the first job's own end state, whatever peers do meanwhile: the batch
             # worker keeps the first job's slot for it. A backend without that rule cancels and submits.
-            follow = continuation_request(request, room, prompt_ids)
+            follow = continuation_request(request, room, prompt_ids, in_thinking=False)
             continue_job = getattr(service.backend, "continue_job", None)
             start = constraint_start(request, prompt_ids)
             if continue_job is not None:
@@ -1074,6 +1094,8 @@ def handler_for(service):
                     options["log_turn"] = False  # log_turn() writes one line for the whole request
                 if offsets:
                     options["image_offsets"] = offsets  # a thinking-cap continuation reuses the same images
+                if getattr(request, "output_sampling", None) is not None and hasattr(service.tokenizer, "think_end_id"):
+                    options["think_end_id"] = service.tokenizer.think_end_id
                 if hasattr(service.tokenizer, "cache_prefix_tokens"):
                     prefix = service.tokenizer.cache_prefix_tokens(request, prompt_ids)
                     shared = getattr(service.tokenizer, "shared_prefix_tokens", lambda request, ids: 0)(request, prompt_ids)

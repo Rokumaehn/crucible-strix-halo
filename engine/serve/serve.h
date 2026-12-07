@@ -34,6 +34,14 @@ inline int Serve(const std::string& ckpt, const ServeSettings& settings) {
     return 2;
   }
   if (settings.vision) eng.EnableVision(ckpt);
+  if (!settings.dflash.empty()) {
+#if defined(__HIPCC__) && defined(QWEN4_MODEL_TARGET)
+    eng.LoadDFlash2(settings.dflash);
+#else
+    std::fprintf(stderr, "serve error: --dflash is only supported on Qwen4 GPU builds\n");
+    return 2;
+#endif
+  }
   PrefixCache<ConversationSnapshot, ConversationPolicy> cache(cache_budget);
   // The budget is this server's snapshot memory, so evicted snapshot chunks stay pinned for the next save.
   SnapshotChunkPool::Instance().SetPinnedLimit(cache_budget);
@@ -45,8 +53,10 @@ inline int Serve(const std::string& ckpt, const ServeSettings& settings) {
   HIP_OK(hipDeviceSynchronize());
   // the line limit follows the context (serve_line.h); the server reads it from "line_bytes".
   crucible::ServeLineReader reader(0, crucible::ServeLineBytes(ctx));
-  std::printf("{\"event\":\"ready\",\"context\":%d,\"cache_tail\":true,\"line_bytes\":%zu,%s%s}\n", ctx, reader.Limit(),
-              crucible::ReadyModelJson().c_str(), eng.AblateRequests() ? ",\"ablate_request\":1" : "");
+  const std::string loop_ready = eng.LoopRequests()
+      ? (",\"loop_request\":1,\"loop_max_passes\":" + std::to_string(eng.LoopMaxPasses())) : "";
+  std::printf("{\"event\":\"ready\",\"context\":%d,\"cache_tail\":true,\"line_bytes\":%zu,%s%s%s}\n", ctx, reader.Limit(),
+              crucible::ReadyModelJson().c_str(), eng.AblateRequests() ? ",\"ablate_request\":1" : "", loop_ready.c_str());
   std::fflush(stdout);
   std::string line;
   bool oversized;
@@ -56,10 +66,15 @@ inline int Serve(const std::string& ckpt, const ServeSettings& settings) {
       if (oversized) throw std::runtime_error("request exceeds the serve JSON-line limit");
       const ServeRequest request = ParseServeRequest(line, ctx, settings.policy);
       if (request.constraint) throw std::runtime_error("constraint_unsupported: structured output needs the batch worker");
+      if (request.output_sampling)
+        throw std::runtime_error("output_sampling_unsupported: phase-dependent sampling needs the batch worker");
+      const AddonSet addons = RequestAddons(request);
+      if (!eng.SupportsAddons(addons))
+        throw std::runtime_error("this engine does not support the requested addons");
       if (!request.images.empty() && !eng.HasVision())
         throw std::runtime_error("this engine runs without the vision tower; start serve with --vision 1");
-      // The request's mode; serial serve runs on the selected stream.
-      eng.SetStreamAblate(std::max(0, eng.ActiveStream()), request.ablate == 1);
+      // Bind canonical per-request runtime addons (ablate, loop_passes) on the active stream.
+      eng.SetStreamAddons(std::max(0, eng.ActiveStream()), addons);
       // Y2: the request's RoPE mode; a change resets the stream first.
       crucible::ApplyStreamRope(eng, std::max(0, eng.ActiveStream()), request.rope);
       // Image tokens key the cache by their pixels, so two images never share an entry.

@@ -10,7 +10,7 @@ import time
 from .api import MAX_MTP_WINDOW, MTP_WINDOW, ApiError
 from . import memory_fit, metrics, structured
 from .engine_messages import ENGINE_REJECTED, IMAGE_FAILED, ProtocolError
-from .backend import EngineBackend, LOOKUP_DEPTH, MAX_CONVERSATION_CACHE_MIB, QUEUED_SECONDS
+from .backend import EngineBackend, LOOKUP_DEPTH, MAX_CONVERSATION_CACHE_MIB, QUEUED_SECONDS, UNSET_THINK_END
 from .batch_scheduler import (ENCODER_SLICE_BAND, ENCODER_SLICE_SECONDS, INTERLEAVE_MIN_ROWS, PACK_ENTER, PASS_EVENTS, MODEL_LAYERS,
                               PendingPrefill, choose, encoder_rows, interleave_passes, packed_mode)
 
@@ -297,7 +297,8 @@ class BatchedEngineBackend(EngineBackend):
             raise ProtocolError("The engine returned an unexpected ping reply.")
 
     def submit(self, ids, request, cache_prefix_tokens=0, shared_prefix_tokens=0, log_turn=True, image_offsets=(),
-               after=None, think_cap=None, client_request_id=None, constraint_from=None, prefix_marks=None):
+               after=None, think_cap=None, client_request_id=None, constraint_from=None, prefix_marks=None,
+               think_end_id=UNSET_THINK_END):
         if request.spec and request.max_tokens > 1:
             # G6a: solo speculative steps (greedy and sampled) with one fixed head.
             # Serial serve with the same policy and seed is the reference.
@@ -316,7 +317,7 @@ class BatchedEngineBackend(EngineBackend):
             if self.jobs.full() or len(ids) > self.pending_token_limit - self.pending_tokens:
                 raise ApiError("The batch request queue is full. Try again later.", status=503)
             job = super().submit(ids, request, cache_prefix_tokens, shared_prefix_tokens, log_turn, image_offsets, after,
-                                 think_cap, client_request_id, constraint_from, prefix_marks)
+                                 think_cap, client_request_id, constraint_from, prefix_marks, think_end_id)
             self.pending_tokens += len(ids)
             return job
 
@@ -595,10 +596,19 @@ class BatchedEngineBackend(EngineBackend):
         self.free_contexts.append(entry.slot_context)
 
     def _slot_for(self, payload):
-        """The engine's rule: the smallest free slot that holds the prompt and every requested token."""
+        """The engine's rule: the smallest free slot that holds the prompt and every requested token.
+
+        A kept slot is already closed in the engine, so opening a regular turn that fits a smaller kept slot would make
+        the engine lease that kept slot instead of a larger free slot. Wait for the kept slot to clear first.
+        """
         need = len(payload["ids"]) + payload["max_tokens"] - 1
         fitting = [context for context in self.free_contexts if context >= need]
-        return min(fitting) if fitting else None
+        if not fitting: return None
+        best = min(fitting)
+        kept = getattr(self, "kept", None)
+        if kept and any(need <= context < best for _, context, _ in kept.values()):
+            return None
+        return best
 
     def _admit(self):
         while len(self.waiting) < WAITING_LIMIT or (self.kept and not self._successors()):
@@ -840,7 +850,8 @@ class BatchedEngineBackend(EngineBackend):
         """Open the continuation of a kept slot first. A cancelled continuation, or one that never arrives within
         KEEP_SECONDS (a client that left between the jobs), frees the slot. Other free slots admit meanwhile."""
         now = time.monotonic()
-        for key, (first, slot_context, since) in list(self.kept.items()):
+        # Admitting smaller kept classes first avoids a larger kept successor taking a smaller kept slot.
+        for key, (first, slot_context, since) in sorted(self.kept.items(), key=lambda item: item[1][1]):
             follow = first.successor
             queued = any(job is follow for job in self.waiting)
             if follow.cancelled.is_set() or now - since > KEEP_SECONDS:
@@ -852,11 +863,27 @@ class BatchedEngineBackend(EngineBackend):
                     self._forget_job(follow)
                 return True
             if queued:
+                need = len(follow.payload["ids"]) + follow.payload["max_tokens"] - 1
+                engine_free = self.free_contexts + [context for _, context, _ in self.kept.values()]
+                fitting = [context for context in engine_free if context >= need]
+                if not fitting:
+                    del self.kept[key]
+                    self.free_contexts.append(slot_context)
+                    return True
                 del self.kept[key]
                 self.waiting = deque(job for job in self.waiting if job is not follow)
                 with self.admission_lock: self.pending_tokens -= len(follow.payload["ids"])
                 self.free_contexts.append(slot_context)
-                return self._open(follow, slot_context)
+                chosen = min(fitting)
+                if chosen not in self.free_contexts:
+                    # Engine FreeSlot picks a kept slot of another class; swap that kept entry to slot_context.
+                    for other_key, (other_first, other_ctx, other_since) in self.kept.items():
+                        if other_ctx == chosen:
+                            self.free_contexts.remove(slot_context)
+                            self.kept[other_key] = (other_first, slot_context, other_since)
+                            self.free_contexts.append(chosen)
+                            break
+                return self._open(follow, chosen)
         return False
 
     def _ready(self):
@@ -946,7 +973,7 @@ class BatchedEngineBackend(EngineBackend):
         below interleave_min_rows ends within the decode gap anyway, so its passes would only delay its own turn.
         """
         if not self.prefill_interleave or rows <= SMALL_ROW_CHUNK or rows < self.interleave_min_rows: return []
-        need = PASS_EVENTS * interleave_passes(self.prefill_interleave)
+        need = PASS_EVENTS * interleave_passes(self.prefill_interleave, layers=getattr(self.model, "layers", MODEL_LAYERS))
         decoders = [ready for ready in self._ready() if ready != id and
                     self.active[ready].job.events.qsize() <= self.active[ready].job.events.maxsize - need]
         return decoders[:SMALL_ROW_CHUNK]
